@@ -260,6 +260,38 @@ def replay(doc):
     assert call('_test/export') == doc
 
 
+def scanner_keys():
+    call('_test/reset', reset, status=204)
+    keys = ['/', 'scan/1', r'scan\u002f1', 'a "quote" \\ / ? ! ` :', 'é'*200, '\\'*200, '"'*200]
+    saved = []
+    for day, key in enumerate(keys):
+        body = dict(packages=[], day=day)
+        reply = call(scan, body, 's', key=key)
+        saved.append((key, body, reply))
+    call(scan, dict(day=7, packages=[pair('1.0.0')]), 's', 409, 'unknown_release', 'no/"\\')
+    call('releases', dict(pair('1.0.0'), day=8), 'f', 201)
+    doc = call('_test/export')
+    rows = zlib.decompress(base64.b64decode(doc['events'][0])).splitlines()
+    original = json.loads(rows[1])
+    for bad in ['', '"'*201, 'scan/1', None, 1]:
+        original['v2'][1] = bad
+        blocks = [Journal.pack([rows[0], encode(original), *rows[2:]])]
+        forged = dict(events=blocks, sha256=hashlib.sha256(encode(blocks)).hexdigest())
+        call('_test/import', forged, status=422, code='validation_failed')
+        assert call('_test/export') == doc
+    call('_test/reset', reset, status=204)
+    call('_test/import', doc, status=204)
+    return saved
+
+
+def verify_scanner_keys(saved):
+    for key, body, reply in saved:
+        assert call(scan, body, 's', key=key) == reply
+        call(scan, dict(body, day=9), 's', 409, 'idempotency_key_reuse', key)
+    call(scan, dict(day=7, packages=[pair('1.0.0')]), 's', 409, 'unknown_release', 'no/"\\')
+    assert call('summary')['day'] == 8
+
+
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as tmp, socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
@@ -279,6 +311,12 @@ if __name__ == '__main__':
             assert call('summary')['day'] == 0
             call('_test/import', snapshot, status=204)
             replay(snapshot)
+            saved = scanner_keys()
+            verify_scanner_keys(saved)
+            child.kill()
+            child.wait()
+            child = start()
+            verify_scanner_keys(saved)
             print('HTTP, abrupt restart and transfer checks passed')
         finally:
             child.kill()

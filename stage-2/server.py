@@ -139,12 +139,13 @@ def execute(fleet, event, op, target, restoring=False, legacy=False):
     return result, True
 
 
-# Fast path for repeated immutable inventories in exported scans. Only match
-# the exact journal envelope. Unusual JSON spellings use the general decoder.
+# Capture the whole JSON string, including escaped quotes and backslashes.
+# Validate the key length after decoding, just as on the general replay path.
 SCAN_ROW = re.compile(
-    rb'(\{"v2":)?\[\["scanner",null\],"([A-Za-z0-9._:-]{1,200})",'
-    rb'"(/deployments/[A-Za-z0-9._:-]{1,64}/scans)",\{"day":(0|[1-9][0-9]*),'
-    rb'"packages":(\[.*\])\}\](\})?')
+    rb'(\{"v2":)?\[\["scanner",null\],("(?:[^"\\]|\\.)*"),'
+    rb'"(/deployments/[A-Za-z0-9._:-]{1,64}/scans)",\{'
+    rb'(?:"day":(0|[1-9][0-9]*),"packages":(\[.*\])|'
+    rb'"packages":(\[.*\]),"day":(0|[1-9][0-9]*))\}\](\})?')
 
 
 class Inventory(list):
@@ -182,8 +183,12 @@ def restore(rows):
     for raw in rows:
         match = SCAN_ROW.fullmatch(raw) if fleet is not None else None
         if match:
-            marker, key, path, day, data, end = match.groups()
+            marker, encoded_key, path, day, data, packages_first, day_last, end = match.groups()
             require(bool(marker) == bool(end) and (legacy or marker))
+            key = decode(encoded_key)
+            require(1 <= len(key) <= 200)
+            if day is None:
+                data, day = packages_first, day_last
             legacy = not marker
             cache_key = legacy, data
             packages = inventories.get(cache_key)
@@ -192,7 +197,7 @@ def restore(rows):
                 if len(inventories) >= 2048:
                     inventories.clear()
                 inventories[cache_key] = packages
-            event = [('scanner', None), key.decode(), path.decode(), dict(day=int(day), packages=packages)]
+            event = [('scanner', None), key, path.decode(), dict(day=int(day), packages=packages)]
             target = event[2].split('/')[2]
             require(execute(fleet, event, 'scans', target, restoring=True, legacy=legacy)[1])
             continue

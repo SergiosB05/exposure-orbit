@@ -55,7 +55,7 @@ def filtered(journal, expected=None):
         assert max(durations) < 1
 
 
-def varied():
+def varied(prefix='scan/', all_roles=False):
     os.environ['EXPOSURE_DB'] = ':memory:'
     seed = dict(reset, teams=[dict(team_id=str(i), token=str(i)) for i in range(20)],
                 deployments=[dict(deployment_id=str(d), team_id=str(d % 20), criticality=2,
@@ -63,7 +63,8 @@ def varied():
     rows = [encode(seed)]
 
     def add(path, body, role='feed'):
-        rows.append(encode({'v2': [[role, None], str(len(rows)), path, body]}))
+        key = (prefix if all_roles or role == 'scanner' else '') + str(len(rows))
+        rows.append(encode({'v2': [[role, None], key, path, body]}))
 
     releases = []
     for p in range(100):
@@ -92,7 +93,7 @@ def varied():
     doc = journal.export()
     with serve(journal) as port:
         elapsed, _ = request(port, '/_test/import', encode(doc))
-        print('54000 varied scans, HTTP import %.3fs' % elapsed, flush=True)
+        print('54000 varied scans, key prefix %r, HTTP import %.3fs' % (prefix[:16], elapsed), flush=True)
         assert request(port, '/_test/export')[1] == doc
         _, summary = request(port, '/summary')
         assert summary['day'] == 179 and summary['open_exposures'] == len(active)*20
