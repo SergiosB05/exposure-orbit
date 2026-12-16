@@ -19,9 +19,12 @@ Export includes compressed journal blocks and a SHA-256 integrity check.
 Treat exports as sensitive because the journal contains tokens. Restrict
 access to the test endpoints to trusted callers.
 
-The planner compares released upgrades by the net exposure weight saved
-through the next maintenance opportunity, including deadlines and new
-exposures. It fills remaining slots with eligible fixes even at zero weight.
+The planner ranks fixing releases by remaining severity and exploitation,
+including newly introduced exposures. It prioritizes net risk reduction
+scaled by criticality and days to the next window. This estimate omits
+overdue multipliers. The summary uses exact deadlines and multipliers.
+The planner fills remaining slots with eligible fixes even at zero weight.
 
 For local tests use Python 3.13 from this directory and run
 `python -B test_http.py`. Tests use a temporary database and a loopback port.
+Run `python -B test_scale.py` for the large single-package planning benchmark.

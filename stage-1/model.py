@@ -1,5 +1,6 @@
 """Validation and deterministic state transitions. All calls are serialized by the server."""
 import re
+from bisect import bisect_left, insort
 from collections import defaultdict
 from functools import lru_cache
 
@@ -139,8 +140,10 @@ class Fleet:
         self.advisories = {}
         self.by_package = defaultdict(dict)
         self.releases = defaultdict(set)
+        self.ordered = defaultdict(list)
         self.coverage = defaultdict(dict)
         self.transitions = {}
+        self.index = {}
         self.planned = set()
         self.responses = {}
         self.summary = None
@@ -234,61 +237,58 @@ class Fleet:
                                 exploited_open=exploited, risk=risk)
         return self.summary
 
+    def upgrade_index(self, p):
+        # Sweep releases once. Membership changes only at range boundaries.
+        # Each advisory gets a bit so a single AND tests whether a fix exists.
+        bits = {i: 1 << n for n, i in enumerate(self.by_package[p])}
+        values = {i: weight(a, False) for i, a in self.by_package[p].items()}
+        versions = sorted(self.releases[p], key=version)
+        previous = frozenset()
+        mask = risk = 0
+        profiles = []
+        for v in versions:
+            current = self.coverage[p][v]
+            for i in previous - current:
+                mask ^= bits[i]
+                risk -= values[i]
+            for i in current - previous:
+                mask |= bits[i]
+                risk += values[i]
+            profiles.append((risk, mask))
+            previous = current
+        # For each coverage pattern only the newest target can be needed.
+        newest = {mask: n for n, (_, mask) in enumerate(profiles)}
+        ranked = sorted(newest.values(), key=lambda n: (profiles[n][0], profiles[n][1].bit_count(), -n))
+        return profiles, {v: n for n, v in enumerate(versions)}, [
+            (n, versions[n], profiles[n][0], ~profiles[n][1]) for n in ranked], {}
+
     def plan(self, day, slots):
         if not slots:
             return []
         choices = []
-        # Score the risk avoided until the next window, charging for newly opened advisories.
-        candidates = {}
-        rankings = {}
         for d, dep in self.deployments.items():
             if day % 7 not in dep['windows']:
                 continue
             span = min((w - day) % 7 or 7 for w in dep['windows'])
             for p, current in self.running[d].items():
-                active = self.affected(p, current)
-                if not active:
+                if not self.coverage[p][current]:
                     continue
-                key = (p, current)
-                if key not in candidates:
-                    options = {}
-                    for v in sorted(self.releases[p], key=version, reverse=True):
-                        if version(v) <= version(current):
-                            break
-                        remaining = self.affected(p, v)
-                        if not remaining:
-                            # A complete fix dominates any partial fix.
-                            options = {remaining: v}
-                            break
-                        if not active.issubset(remaining):
-                            options.setdefault(remaining, v)
-                    candidates[key] = options
-                if not candidates[key]:
-                    continue
-                profile = (key, span, tuple(self.open[d][i] for i in active))
-                if profile in rankings:
-                    gain, v = rankings[profile]
-                    choices.append((-gain * dep['criticality'], d, p, v))
-                    continue
-                best = None
-                for remaining, v in candidates[key].items():
-                    gain = 0
-                    for i in active - remaining:
-                        a = self.advisories[i]
-                        due = self.open[d][i] + delay(a['severity'])
-                        late = min(span, max(0, day + span - 1 - due))
-                        gain += weight(a, False) * (span + 4 * late)
-                    gain -= span * sum(weight(self.advisories[i], False) for i in remaining - active)
-                    score = (gain, len(active - remaining), version(v))
-                    if best is None or score > best[0]:
-                        best = score, v
+                if p not in self.index:
+                    self.index[p] = self.upgrade_index(p)
+                profiles, positions, ranked, cache = self.index[p]
+                if current not in cache:
+                    pos = positions[current]
+                    risk, active = profiles[pos]
+                    cache[current] = next(((risk - cost, v) for n, v, cost, safe in ranked
+                                           if n > pos and active & safe), None)
+                best = cache[current]
                 if best:
-                    rankings[profile] = best[0][0], best[1]
-                    choices.append((-best[0][0] * dep['criticality'], d, p, best[1]))
+                    gain, v = best
+                    choices.append((-gain * span * dep['criticality'], d, p, v))
         return [dict(deployment_id=d, package=p, version=v)
                 for _, d, p, v in sorted(choices)[:slots]]
 
-    def apply(self, op, target, b, saved_upgrades=None):
+    def apply(self, op, target, b):
         day = b['day']
         require(day >= self.day, 409, 'stale_time')
         if op == 'tokens':
@@ -303,17 +303,28 @@ class Fleet:
             require(b['version'] not in versions, 409, 'already_released')
             versions.add(b['version'])
             p, v = b['package'], b['version']
-            self.coverage[p][v] = frozenset(i for i, a in self.by_package[p].items() if contains(a, v))
+            self.index.pop(p, None)
+            insort(self.ordered[p], v, key=version)
+            self.coverage[p][v] = {i for i, a in self.by_package[p].items() if contains(a, v)}
             return 201, {'release': b}
         if op == 'advisories':
             i, p = b['advisory_id'], b['package']
             require(i not in self.advisories, 409, 'already_exists')
+            self.index.pop(p, None)
             a = dict(b, published_day=day, exploited_day=None)
             del a['day']
             self.advisories[i] = self.by_package[p][i] = a
-            for v in self.coverage[p]:
-                if contains(a, v):
-                    self.coverage[p][v] |= {i}
+            ordered = self.ordered[p]
+            intervals = []
+            for r in a['ranges']:
+                lo, hi = r['introduced'], r['fixed']
+                intervals.append((bisect_left(ordered, version(lo), key=version) if lo else 0,
+                                  bisect_left(ordered, version(hi), key=version) if hi else len(ordered)))
+            end = 0
+            for start, stop in sorted(intervals):
+                for v in ordered[max(start, end):stop]:
+                    self.coverage[p][v].add(i)
+                end = max(end, stop)
             self.transitions.clear()
             for d, packages in self.running.items():
                 if p in packages and i in self.affected(p, packages[p]):
@@ -322,11 +333,12 @@ class Fleet:
         if op == 'exploited':
             a = self.advisories[target]
             require(a['exploited_day'] is None, 409, 'already_exploited')
+            self.index.pop(a['package'], None)
             self.advisories[target] = self.by_package[a['package']][target] = dict(a, exploited_day=day)
             return 200, {'advisory': self.advisories[target]}
         if op == 'plans':
             require(day not in self.planned, 409, 'already_planned')
-            upgrades = self.plan(day, b['slots']) if saved_upgrades is None else saved_upgrades
+            upgrades = self.plan(day, b['slots'])
             plan = dict(b, upgrades=upgrades)
             self.planned.add(day)
             return 201, {'plan': plan}

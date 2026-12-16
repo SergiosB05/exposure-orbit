@@ -1,5 +1,8 @@
 """Black-box checks against a disposable child service."""
 import http.client
+import base64
+import hashlib
+import zlib
 import json
 import os
 import socket
@@ -9,6 +12,7 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from itertools import count
+from server import Journal, encode
 
 keys = count()
 reset = dict(teams=[dict(team_id=t, token=t) for t in 'tu'],
@@ -60,6 +64,17 @@ def pair(v):
 
 def boundaries():
     call('_test/reset', reset, status=204)
+    for path, roles in [('tokens', 'o'), ('releases', 'f'), ('advisories', 'f'),
+                        (flag, 'f'), (scan, 's'), (change, 'o'), ('plans', 'o')]:
+        for token in 'ofst':
+            if token not in roles:
+                call(path, {}, token, 403, 'forbidden')
+        call(path, {}, '', 401, 'unauthenticated')
+    for path, roles in [(read, 'ot'), ('exposures', 'ot'), ('advisories/A', 'o'), ('summary', 'o')]:
+        for token in 'ofst':
+            if token not in roles:
+                call(path, token=token, status=403, code='forbidden')
+        call(path, token='', status=401, code='unauthenticated')
     for package in ('z', 'a'):
         for v in ('0.0.0', '999999999.0.0'):
             call('releases', dict(package=package, version=v, day=0), 'f', 201)
@@ -73,6 +88,7 @@ def boundaries():
         call('advisories', dict(a, severity=101), 'f', 422)
     assert len(call('exposures')['exposures']) == 2
     assert len(call('plans', dict(day=0, slots=1000), status=201)['plan']['upgrades']) == 2
+    reject_forged_plan()
     assert call('plans', dict(day=7, slots=0), status=201)['plan']['upgrades'] == []
     call('tokens', dict(day=7, team_id='t', token='new'))
     call(read, token='t', status=401)
@@ -81,6 +97,21 @@ def boundaries():
     call('tokens', dict(day=7, role='ops', token='n'), status=422)
     call('tokens', dict(day=7, team_id='unknown', token='n'), status=404)
     call('releases', dict(day=7, package='z', version='1.0.0'), 'f', 409, 'idempotency_key_reuse', 'z')
+
+
+def reject_forged_plan():
+    doc = call('_test/export')
+    blocks = doc['events'].copy()
+    rows = zlib.decompress(base64.b64decode(blocks[-1])).splitlines()
+    event = json.loads(rows[-1])
+    assert event[2] == '/plans' and event[-1]
+    event[-1] = []
+    rows[-1] = encode(event)
+    blocks[-1] = Journal.pack(rows)
+    forged = dict(events=blocks, sha256=hashlib.sha256(encode(blocks)).hexdigest())
+    call('_test/import', forged, status=422, code='validation_failed')
+    assert call('_test/export') == doc
+    assert call('plans', event[3], status=201, key=event[1])['plan']['upgrades']
 
 
 def check():
@@ -102,7 +133,10 @@ def check():
     call(scan, old, 's', 409, 'unknown_release', 'no')
     ranges = [dict(introduced=None, fixed='1.10.0'), dict(introduced='2.0.0', fixed=None)]
     advisory = dict(advisory_id='A', day=0, package='p', ranges=ranges, severity=90, likelihood=0)
+    call(flag, dict(day=0), 'f', 404, 'not_found', 'k')
     call('advisories', advisory, 'f', 201, key='a')
+    call(flag, dict(day=0), 'f', 404, 'not_found', 'k')
+    assert call('advisories/A')['advisory']['exploited_day'] is None
     call('advisories', advisory, 'f', 409, 'already_exists')
     for v in ('1.9.0', '1.10.0', '2.0.0'):
         call('releases', dict(pair(v), day=0), 'f', 201, key=v)
@@ -164,6 +198,8 @@ def check():
 def replay(doc):
     old = dict(day=0, packages=[pair('1.9.0')])
     assert call('_test/export') == doc
+    call(flag, dict(day=0), 'x', 404, 'not_found', 'k')
+    call(flag, dict(day=1), 'x', 409, 'idempotency_key_reuse', 'k')
     call(scan, old, 's', 409, 'unknown_release', 'no')
     assert call(scan, old, 's', key='scan')['deployment']['last_scan_day'] == 0
     assert call(flag, dict(day=7), 'x', key='flag')['advisory']['exploited_day'] == 7

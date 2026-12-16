@@ -5,12 +5,13 @@ import json
 import os
 import re
 import sqlite3
+import socketserver
 import threading
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from model import Error, Fleet, ID, fields, found, require, validate, version
+from model import Error, Fleet, ID, fields, found, require, validate
 
 ROUTES = {
     ('POST', '/tokens'): 'ops',
@@ -52,7 +53,7 @@ def route(method, path, caller, fleet):
     allowed = ROUTES.get((method, '/'.join(parts)))
     found(allowed)
     require(caller[0] in allowed.split(), 403, 'forbidden')
-    if target is not None:
+    if target is not None and method == 'GET':
         if parts[1] == 'deployments':
             fleet.deployment(target, caller[1])
         else:
@@ -81,21 +82,36 @@ def read(fleet, path, query, target, team):
     return fleet.exposures(team, only, after, int(limit))
 
 
-def execute(fleet, event, op, target):
+def missing_target(fleet, op, target):
+    if target is None:
+        return False
+    return target not in (fleet.advisories if op == 'exploited' else fleet.deployments)
+
+
+def execute(fleet, event, op, target, restoring=False):
     caller, key, path, body, *saved = event
     identity = (tuple(caller), key)
     previous = fleet.responses.get(identity)
+    missing = missing_target(fleet, op, target)
     if previous:
+        found(not missing)
         require(previous[:2] == (path, body), 409, 'idempotency_key_reuse')
         return previous[2], False
     try:
-        result = fleet.apply(op, target, body, *saved)
-        if op == 'plans' and not saved:
-            event.append(result[1]['plan']['upgrades'])
+        found(not missing)
+        result = fleet.apply(op, target, body)
         fleet.day = body['day']
         fleet.summary = None
     except Error as error:
         result = error.result
+    if op == 'plans' and result[0] == 201:
+        upgrades = result[1]['plan']['upgrades']
+        if restoring:
+            require(saved == [upgrades])
+        else:
+            event.append(upgrades)
+    else:
+        require(not saved)
     fleet.responses[identity] = path, body, result
     return result, True
 
@@ -111,19 +127,7 @@ def restore(rows):
             require(tuple(caller) in fleet.tokens and type(key) is str and 1 <= len(key) <= 200)
             op, target = route('POST', path, caller, fleet)
             validate(op, body)
-            if saved:
-                require(op == 'plans' and len(saved) == 1 and type(saved[0]) is list)
-                require(len(saved[0]) <= body['slots'])
-                seen = set()
-                for upgrade in saved[0]:
-                    fields(upgrade, 'deployment_id package version')
-                    d, p, v = (upgrade[k] for k in ('deployment_id', 'package', 'version'))
-                    require((d, p) not in seen and body['day'] % 7 in fleet.deployments[d]['windows'])
-                    seen.add((d, p))
-                    current = fleet.running[d][p]
-                    require(v in fleet.releases[p] and version(v) > version(current))
-                    require(fleet.affected(p, current) - fleet.affected(p, v))
-            require(execute(fleet, event, op, target)[1])
+            require(execute(fleet, event, op, target, restoring=True)[1])
     return fleet
 
 
@@ -182,7 +186,7 @@ class Journal:
         parsed = urlsplit(url)
         path = unquote(parsed.path)
         if method == 'GET' and path == '/health':
-            return 200, {}
+            return 200, {'status': 'ok'}
         if method == 'GET' and path == '/_test/export':
             return 200, self.export()
         if method == 'POST' and path in ('/_test/reset', '/_test/import'):
@@ -200,9 +204,13 @@ class Journal:
         if method == 'GET':
             return 200, read(fleet, path, parsed.query, target, caller[1])
         key = headers.get('Idempotency-Key', '')
-        require(1 <= len(key) <= 200 and len(headers.get_all('Idempotency-Key')) == 1)
-        body = decode(raw)
-        validate(op, body)
+        try:
+            require(1 <= len(key) <= 200 and len(headers.get_all('Idempotency-Key')) == 1)
+            body = decode(raw)
+            validate(op, body)
+        except (Error, UnicodeError):
+            found(not missing_target(fleet, op, target))
+            raise
         event = [caller, key, path, body]
         result, fresh = execute(fleet, event, op, target)
         if fresh:
@@ -216,6 +224,15 @@ class Journal:
             self.rows.append(data)
             self.cache(data)
         return result
+
+
+class Server(ThreadingHTTPServer):
+    request_queue_size = 128
+
+    def server_bind(self):
+        # HTTPServer normally performs a reverse DNS lookup during startup.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -248,7 +265,10 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == '__main__':
+    port = int(os.getenv('PORT', '8080'))
+    print(f'Opening Exposure journal for port {port}', flush=True)
     lock = threading.Lock()
     journal = Journal()
-    ThreadingHTTPServer.request_queue_size = 128
-    ThreadingHTTPServer(('0.0.0.0', int(os.getenv('PORT', '8080'))), Handler).serve_forever()
+    with Server(('0.0.0.0', port), Handler) as server:
+        print(f'Exposure listening on 0.0.0.0:{server.server_port}', flush=True)
+        server.serve_forever()
