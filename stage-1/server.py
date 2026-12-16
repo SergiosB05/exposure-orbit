@@ -1,0 +1,254 @@
+"""HTTP adapter and crash-safe journal. A committed event precedes every acknowledgement."""
+import base64
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import threading
+import zlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, unquote, urlsplit
+
+from model import Error, Fleet, ID, fields, found, require, validate, version
+
+ROUTES = {
+    ('POST', '/tokens'): 'ops',
+    ('POST', '/releases'): 'feed',
+    ('POST', '/advisories'): 'feed',
+    ('POST', '/advisories/*/exploited'): 'feed',
+    ('POST', '/deployments/*/scans'): 'scanner',
+    ('POST', '/deployments/*/changes'): 'ops',
+    ('POST', '/plans'): 'ops',
+    ('GET', '/deployments/*'): 'ops team',
+    ('GET', '/advisories/*'): 'ops',
+    ('GET', '/exposures'): 'ops team',
+    ('GET', '/summary'): 'ops',
+}
+
+
+def encode(obj):
+    return json.dumps(obj, separators=(',', ':'), ensure_ascii=True).encode()
+
+
+def unique(pairs):
+    obj = dict(pairs)
+    require(len(obj) == len(pairs))
+    return obj
+
+
+def decode(raw):
+    try:
+        return json.loads(raw.decode('utf-8'), object_pairs_hook=unique)
+    except (ValueError, RecursionError):
+        raise Error(422, 'validation_failed')
+
+
+def route(method, path, caller, fleet):
+    parts = path.split('/')
+    target = None
+    if len(parts) >= 3 and parts[1] in ('deployments', 'advisories'):
+        target, parts[2] = parts[2], '*'
+    allowed = ROUTES.get((method, '/'.join(parts)))
+    found(allowed)
+    require(caller[0] in allowed.split(), 403, 'forbidden')
+    if target is not None:
+        if parts[1] == 'deployments':
+            fleet.deployment(target, caller[1])
+        else:
+            found(target in fleet.advisories)
+    return parts[-1], target
+
+
+def read(fleet, path, query, target, team):
+    if target is not None:
+        if path.startswith('/deployments/'):
+            return {'deployment': fleet.deployments[target]}
+        return {'advisory': fleet.advisories[target]}
+    if path == '/summary':
+        return fleet.totals()
+    q = parse_qs(query, keep_blank_values=True)
+    only = q['deployment_id'][0] if 'deployment_id' in q else None
+    if only is not None:
+        fleet.deployment(only, team)
+    require(all(len(v) == 1 for v in q.values()))
+    limit = q.get('limit', ['100'])[0]
+    require(re.fullmatch('[0-9]+', limit) and 1 <= int(limit) <= 500)
+    after = ('', '')
+    if 'after' in q:
+        after = tuple(q['after'][0].split('/'))
+        require(len(after) == 2 and all(ID.fullmatch(x) for x in after))
+    return fleet.exposures(team, only, after, int(limit))
+
+
+def execute(fleet, event, op, target):
+    caller, key, path, body, *saved = event
+    identity = (tuple(caller), key)
+    previous = fleet.responses.get(identity)
+    if previous:
+        require(previous[:2] == (path, body), 409, 'idempotency_key_reuse')
+        return previous[2], False
+    try:
+        result = fleet.apply(op, target, body, *saved)
+        if op == 'plans' and not saved:
+            event.append(result[1]['plan']['upgrades'])
+        fleet.day = body['day']
+        fleet.summary = None
+    except Error as error:
+        result = error.result
+    fleet.responses[identity] = path, body, result
+    return result, True
+
+
+def restore(rows):
+    fleet = None
+    for raw in rows:
+        event = decode(raw)
+        if fleet is None:
+            fleet = Fleet(event)
+        else:
+            caller, key, path, body, *saved = event
+            require(tuple(caller) in fleet.tokens and type(key) is str and 1 <= len(key) <= 200)
+            op, target = route('POST', path, caller, fleet)
+            validate(op, body)
+            if saved:
+                require(op == 'plans' and len(saved) == 1 and type(saved[0]) is list)
+                require(len(saved[0]) <= body['slots'])
+                seen = set()
+                for upgrade in saved[0]:
+                    fields(upgrade, 'deployment_id package version')
+                    d, p, v = (upgrade[k] for k in ('deployment_id', 'package', 'version'))
+                    require((d, p) not in seen and body['day'] % 7 in fleet.deployments[d]['windows'])
+                    seen.add((d, p))
+                    current = fleet.running[d][p]
+                    require(v in fleet.releases[p] and version(v) > version(current))
+                    require(fleet.affected(p, current) - fleet.affected(p, v))
+            require(execute(fleet, event, op, target)[1])
+    return fleet
+
+
+class Journal:
+    # Each row is a reset or a first completed request. Replay derives immutable
+    # responses. Accepted plans retain their exact historical upgrade choices.
+    def __init__(self):
+        self.db = sqlite3.connect(os.getenv('EXPOSURE_DB', 'fleet.db'), check_same_thread=False)
+        self.db.execute('PRAGMA journal_mode=WAL')
+        self.db.execute('PRAGMA synchronous=FULL')
+        self.db.execute('CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY, data BLOB)')
+        self.rows = [row[0] for row in self.db.execute('SELECT data FROM events ORDER BY seq')]
+        self.fleet = restore(self.rows)
+        self.blocks = []
+        self.pending = []
+        for raw in self.rows:
+            self.cache(raw)
+
+    def cache(self, raw):
+        self.pending.append(raw)
+        if len(self.pending) == 128:
+            self.blocks.append(self.pack(self.pending))
+            self.pending = []
+
+    @staticmethod
+    def pack(rows):
+        return base64.b64encode(zlib.compress(b'\n'.join(rows), 1)).decode()
+
+    def export(self):
+        blocks = self.blocks + ([self.pack(self.pending)] if self.pending else [])
+        return {'events': blocks, 'sha256': hashlib.sha256(encode(blocks)).hexdigest()}
+
+    def load(self, doc):
+        try:
+            fields(doc, 'events sha256')
+            blocks = doc['events']
+            require(type(blocks) is list and hashlib.sha256(encode(blocks)).hexdigest() == doc['sha256'])
+            rows = []
+            for block in blocks:
+                rows.extend(zlib.decompress(base64.b64decode(block, validate=True)).split(b'\n'))
+            fleet = restore(rows)
+        except Exception:
+            raise Error(422, 'validation_failed')
+        self.replace(rows, fleet)
+
+    def replace(self, rows, fleet):
+        with self.db:
+            self.db.execute('DELETE FROM events')
+            self.db.executemany('INSERT INTO events(data) VALUES (?)', ((raw,) for raw in rows))
+        self.rows, self.fleet = rows, fleet
+        self.blocks, self.pending = [], []
+        for raw in rows:
+            self.cache(raw)
+
+    def request(self, method, url, headers, raw):
+        parsed = urlsplit(url)
+        path = unquote(parsed.path)
+        if method == 'GET' and path == '/health':
+            return 200, {}
+        if method == 'GET' and path == '/_test/export':
+            return 200, self.export()
+        if method == 'POST' and path in ('/_test/reset', '/_test/import'):
+            doc = decode(raw)
+            if path == '/_test/reset':
+                self.replace([encode(doc)], Fleet(doc))
+            else:
+                self.load(doc)
+            return 204, None
+        fleet = self.fleet
+        scheme, _, token = headers.get('Authorization', '').partition(' ')
+        caller = fleet and scheme.lower() == 'bearer' and fleet.callers.get(token)
+        require(caller, 401, 'unauthenticated')
+        op, target = route(method, path, caller, fleet)
+        if method == 'GET':
+            return 200, read(fleet, path, parsed.query, target, caller[1])
+        key = headers.get('Idempotency-Key', '')
+        require(1 <= len(key) <= 200 and len(headers.get_all('Idempotency-Key')) == 1)
+        body = decode(raw)
+        validate(op, body)
+        event = [caller, key, path, body]
+        result, fresh = execute(fleet, event, op, target)
+        if fresh:
+            data = encode(event)
+            try:
+                with self.db:
+                    self.db.execute('INSERT INTO events(data) VALUES (?)', (data,))
+            except sqlite3.Error:
+                # Do not expose a transition whose commit is uncertain.
+                os._exit(1)
+            self.rows.append(data)
+            self.cache(data)
+        return result
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+
+    def log_message(self, *args):
+        pass
+
+    def handle_request(self):
+        try:
+            length = int(self.headers.get('Content-Length', 0))
+            require(length >= 0)
+            raw = self.rfile.read(length)
+            with lock:
+                status, payload = journal.request(self.command, self.path, self.headers, raw)
+        except Error as error:
+            status, payload = error.result
+        except (ValueError, OverflowError, UnicodeError):
+            status, payload = Error(422, 'validation_failed').result
+        data = b'' if status == 204 else encode(payload)
+        self.send_response(status)
+        if status != 204:
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(data)))
+        self.end_headers()
+        if data:
+            self.wfile.write(data)
+
+    do_GET = do_POST = handle_request
+
+
+if __name__ == '__main__':
+    lock = threading.Lock()
+    journal = Journal()
+    ThreadingHTTPServer.request_queue_size = 128
+    ThreadingHTTPServer(('0.0.0.0', int(os.getenv('PORT', '8080'))), Handler).serve_forever()

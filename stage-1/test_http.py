@@ -1,0 +1,199 @@
+"""Black-box checks against a disposable child service."""
+import http.client
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from itertools import count
+
+keys = count()
+reset = dict(teams=[dict(team_id=t, token=t) for t in 'tu'],
+             deployments=[dict(deployment_id=d, team_id=t, criticality=2, windows=[0])
+                          for d, t in zip('de', 'tu')],
+             feed_token='f', scanner_token='s', ops_token='o')
+
+
+def call(path, body=None, token='o', status=200, code=None, key=None):
+    con = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+    headers = {'Authorization': 'Bearer ' + token}
+    if key != '':
+        headers['Idempotency-Key'] = key if key is not None else str(next(keys))
+    raw = body if isinstance(body, bytes) else json.dumps(body) if body is not None else None
+    con.request('GET' if body is None else 'POST', '/' + path, raw, headers)
+    res = con.getresponse()
+    data = res.read()
+    con.close()
+    assert res.status == status, (path, status, res.status, data[:200])
+    value = json.loads(data) if data else None
+    if code:
+        assert value['error']['code'] == code and value['error']['message']
+    return value
+
+
+def start():
+    proc = subprocess.Popen([sys.executable, '-B', 'server.py'], env=dict(os.environ,
+                            EXPOSURE_DB=db, PORT=str(port)))
+    for _ in range(100):
+        with socket.socket() as sock:
+            sock.settimeout(.05)
+            if sock.connect_ex(('127.0.0.1', port)) == 0:
+                call('health', token='')
+                return proc
+        time.sleep(.02)
+    proc.kill()
+    raise AssertionError('startup')
+
+
+scan = 'deployments/d/scans'
+change = 'deployments/d/changes'
+read = 'deployments/d'
+flag = 'advisories/A/exploited'
+
+
+def pair(v):
+    return dict(package='p', version=v)
+
+
+def boundaries():
+    call('_test/reset', reset, status=204)
+    for package in ('z', 'a'):
+        for v in ('0.0.0', '999999999.0.0'):
+            call('releases', dict(package=package, version=v, day=0), 'f', 201)
+    packages = [dict(package=p, version='0.0.0') for p in ('z', 'a')]
+    result = call(scan, dict(day=0, packages=packages), 's')
+    assert result['deployment']['packages'] == packages[::-1]
+    for package in ('z', 'a'):
+        a = dict(advisory_id=package, package=package, day=0, severity=0, likelihood=1000,
+                 ranges=[dict(introduced='0.0.0', fixed='999999999.0.0')])
+        call('advisories', a, 'f', 201, key=package)
+        call('advisories', dict(a, severity=101), 'f', 422)
+    assert len(call('exposures')['exposures']) == 2
+    assert len(call('plans', dict(day=0, slots=1000), status=201)['plan']['upgrades']) == 2
+    assert call('plans', dict(day=7, slots=0), status=201)['plan']['upgrades'] == []
+    call('tokens', dict(day=7, team_id='t', token='new'))
+    call(read, token='t', status=401)
+    call(read, token='new')
+    call('tokens', dict(day=7, team_id='u', token='t'), status=409, code='token_taken')
+    call('tokens', dict(day=7, role='ops', token='n'), status=422)
+    call('tokens', dict(day=7, team_id='unknown', token='n'), status=404)
+    call('releases', dict(day=7, package='z', version='1.0.0'), 'f', 409, 'idempotency_key_reuse', 'z')
+
+
+def check():
+    call('_test/reset', reset, status=204)
+    call(scan, b'{', '', 401, 'unauthenticated')
+    call('deployments/missing/scans', b'{', 'o', 403, 'forbidden')
+    call('deployments/missing/scans', b'{', 's', 404, 'not_found')
+    call(read, token='u', status=404)
+    assert call(read, token='t')['deployment']['last_scan_day'] is None
+    call('summary', token='t', status=403)
+    for bad in [dict(reset, ops_token='f'), dict(reset, teams=[]),
+                dict(reset, deployments=[dict(reset['deployments'][0], windows=[0, 0])])]:
+        call('_test/reset', bad, status=422)
+    for v in ['01.0.0', '1.2.3\n', '1234567890.0.0', '0.1', None, True]:
+        call('releases', dict(pair(v), day=0), 'f', 422, 'validation_failed')
+    for key in ['', 'k' * 201]:
+        call('releases', dict(pair('1.0.0'), day=0), 'f', 422, key=key)
+    old = dict(day=0, packages=[pair('1.9.0')])
+    call(scan, old, 's', 409, 'unknown_release', 'no')
+    ranges = [dict(introduced=None, fixed='1.10.0'), dict(introduced='2.0.0', fixed=None)]
+    advisory = dict(advisory_id='A', day=0, package='p', ranges=ranges, severity=90, likelihood=0)
+    call('advisories', advisory, 'f', 201, key='a')
+    call('advisories', advisory, 'f', 409, 'already_exists')
+    for v in ('1.9.0', '1.10.0', '2.0.0'):
+        call('releases', dict(pair(v), day=0), 'f', 201, key=v)
+    call('releases', dict(pair('1.9.0'), day=500), 'f', 409, 'already_released')
+    call(scan, old, 's', key='scan')
+    call(scan, dict(old, packages=old['packages'] * 2), 's', 422)
+    call(scan, dict(old, packages=[dict(pair('1.9.0'), x=1)]), 's', 422)
+    for i, severity in zip('BCD', [89, 40, 0]):
+        call('advisories', dict(advisory, advisory_id=i, severity=severity), 'f', 201)
+    call(scan, dict(day=1, packages=[pair('2.0.0')]), 's')
+    rows = call('exposures')['exposures']
+    assert [x['fix_by'] for x in rows] == [7, 30, 90, 180]
+    assert call('exposures?after=d%2FA&limit=1', token='t') == dict(exposures=rows[1:2], has_more=True)
+    assert not call('exposures', token='u')['exposures']
+    call('exposures?deployment_id=d', token='u', status=404)
+    for q in ['limit=0', 'limit=501', 'after=d/', 'after=d/a/b']:
+        call('exposures?' + q, status=422)
+    call(flag, dict(day=7), 'f', key='flag')
+    assert call('advisories', advisory, 'f', 201, key='a')['advisory']['exploited_day'] is None
+    call(flag, dict(day=7), 'f', 409, 'already_exploited')
+    assert call('advisories/A')['advisory']['exploited_day'] == 7
+    assert call('summary')['risk'] == 2 * (900 + 89 + 40)
+    call(change, dict(day=8, criticality=5), key='change')
+    assert call('summary') == dict(day=8, risk=5*(4500+89+40), overdue=1,
+                                   exploited_open=1, open_exposures=4)
+    call(scan, dict(day=8, packages=[]), 's')
+    assert not call('exposures')['exposures']
+    call(scan, dict(old, day=8), 's')
+    assert call('exposures')['exposures'][0]['fix_by'] == 15
+    for slots in [-1, 1001, False]:
+        call('plans', dict(day=8, slots=slots), status=422)
+    assert not call('plans', dict(day=8, slots=1), status=201)['plan']['upgrades']
+    call(change, dict(day=9, windows=[2]))
+    plan = dict(day=9, slots=1000)
+    assert call('plans', plan, status=201, key='p')['plan']['upgrades'] == [
+        dict(pair('1.10.0'), deployment_id='d')]
+    call('plans', plan, status=409, code='already_planned')
+    assert call(read)['deployment']['packages'] == old['packages']
+    call('tokens', dict(day=10, token='x', role='feed', team_id='t'), status=422)
+    rotation = dict(day=10, role='feed', token='x')
+    assert call('tokens', rotation, key='r') == {'token': dict(day=10, role='feed')}
+    call(flag, dict(day=7), 'f', 401)
+    call('tokens', dict(rotation, token='f'), status=409, code='token_taken')
+    call('releases', dict(pair('1.9.0'), day=0), 'x', 201, key='1.9.0')
+    call(flag, dict(day=7), 'x', 409, 'idempotency_key_reuse', 'a')
+    call(change, dict(day=0, criticality=1), status=409, code='stale_time')
+    call(change, dict(day=0, criticality=True), status=422, key='change')
+    with ThreadPoolExecutor(50) as pool:
+        t = time.monotonic()
+        results = list(pool.map(lambda i: call('releases', dict(pair('3.0.0'), day=11),
+                                               'x', 201, key='k'*200), range(50)))
+        assert all(r == results[0] for r in results)
+        list(pool.map(lambda i: call('releases', dict(pair('4.0.'+str(i)), day=11),
+                                     'x', 201), range(50)))
+        print('50 retries and 50 distinct writes in %.3fs' % (time.monotonic()-t))
+    return call('_test/export')
+
+
+def replay(doc):
+    old = dict(day=0, packages=[pair('1.9.0')])
+    assert call('_test/export') == doc
+    call(scan, old, 's', 409, 'unknown_release', 'no')
+    assert call(scan, old, 's', key='scan')['deployment']['last_scan_day'] == 0
+    assert call(flag, dict(day=7), 'x', key='flag')['advisory']['exploited_day'] == 7
+    assert call(change, dict(day=8, criticality=5), key='change')['deployment']['windows'] == [0]
+    assert call('plans', dict(day=9, slots=1000), status=201, key='p')['plan']['upgrades']
+    call('tokens', dict(day=10, role='feed', token='x'), key='r')
+    assert call('summary')['day'] == 11
+    call('_test/import', dict(doc, sha256='bad'), status=422)
+    assert call('_test/export') == doc
+
+
+if __name__ == '__main__':
+    with tempfile.TemporaryDirectory() as tmp, socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        port = sock.getsockname()[1]
+        sock.close()
+        db = os.path.join(tmp, 'data')
+        child = start()
+        try:
+            boundaries()
+            snapshot = check()
+            child.kill()
+            child.wait()
+            child = start()
+            replay(snapshot)
+            call('_test/reset', reset, status=204)
+            assert call('summary')['day'] == 0
+            call('_test/import', snapshot, status=204)
+            replay(snapshot)
+            print('HTTP, abrupt restart and transfer checks passed')
+        finally:
+            child.kill()
+            child.wait()

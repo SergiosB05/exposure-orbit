@@ -1,0 +1,5 @@
+FROM python:3.13-slim
+WORKDIR /service
+COPY server.py model.py ./
+ENV PORT=8080 EXPOSURE_DB=/service/fleet.db
+CMD ["python", "-B", "server.py"]
