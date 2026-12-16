@@ -39,6 +39,9 @@ The planner fills remaining slots with eligible fixes even at zero weight.
 For local tests use Python 3.13 from this directory and run
 `python -B test_http.py`. Tests use a temporary database and a loopback port.
 Run `python -B test_scale.py` for the large single-package planning benchmark.
+It also runs 50 synchronized HTTP clients against empty and sparse filters.
+Run `python -B test_latency.py` for a 180-day import with 54,000 randomized
+scans. These timing checks use loopback HTTP and in-memory SQLite.
 
 Run `python -B test_stage2.py` for ecosystem and transfer checks with
 the frozen sibling directory. For the optional browser test install

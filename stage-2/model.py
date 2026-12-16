@@ -164,6 +164,8 @@ class Fleet:
         self.deployments = {}
         self.running = {}
         self.open = {}
+        self.pages = {}
+        self.replay_history = None
         self.advisories = {}
         self.by_package = defaultdict(dict)
         self.releases = defaultdict(dict)
@@ -237,6 +239,23 @@ class Fleet:
 
     def scan(self, d, b):
         items = b['packages']
+        if self.replay_history is not None:
+            cached = getattr(items, 'prepared', None)
+            if cached is None:
+                entries = getattr(items, 'entries', None)
+                if entries is None:
+                    entries = [pair(x.get('ecosystem', 'plain'), x['package'], x['version']) for x in items]
+                new = {p: v for p, v, _ in entries}
+                require(all(v in self.releases.get(p, ()) for p, v in new.items()), 409, 'unknown_release')
+                packages = [x for _, _, x in sorted(entries)]
+                if hasattr(items, 'entries'):
+                    items.prepared = new, packages
+            else:
+                new, packages = cached
+            self.running[d] = new
+            self.replay_history[d].append((b['day'], new))
+            return dict(self.deployments[d], packages=packages, last_scan_day=b['day'])
+        self.pages.pop(d, None)
         previous = self.last_inventory.get(d)
         key = id(previous), id(items)
         if key not in self.scan_deltas:
@@ -259,15 +278,49 @@ class Fleet:
         return dict(self.deployments[d], packages=packages,
                     last_scan_day=b['day'])
 
+    def finish_replay(self):
+        # Plans consult running versions and coverage, never past deadlines.
+        # Walk back only until the final open exposures lose continuity.
+        for d, history in self.replay_history.items():
+            opened = self.open[d]
+            opened.clear()
+            self.spelling[d] = {package(x): x['version'] for x in self.deployments[d]['packages']}
+            active = {p: self.coverage[p][v] for p, v in self.running[d].items()
+                      if self.coverage[p][v]}
+            start = history[-1][0]
+            for day, inventory in reversed(history[:-1]):
+                if not active:
+                    break
+                for p, ids in list(active.items()):
+                    earlier = self.coverage[p].get(inventory.get(p), ())
+                    if ids is earlier or ids.issubset(earlier):
+                        continue
+                    opened.update(dict.fromkeys(ids.difference(earlier), start))
+                    common = ids.intersection(earlier)
+                    if common:
+                        active[p] = common
+                    else:
+                        del active[p]
+                start = day
+            for ids in active.values():
+                opened.update(dict.fromkeys(ids, start))
+            for i, day in opened.items():
+                opened[i] = max(day, self.advisories[i]['published_day'])
+        self.replay_history = None
+
     def exposures(self, team, only, after, limit, ecosystem):
         rows = []
         for d in sorted(self.deployments):
             if (only and only != d) or (team and self.deployments[d]['team_id'] != team) or d < after[0]:
                 continue
-            for i in sorted(self.open[d]):
+            if d not in self.pages:
+                ids = sorted(self.open[d])
+                pages = {None: ids}
+                for i in ids:
+                    pages.setdefault(self.advisories[i]['ecosystem'], []).append(i)
+                self.pages[d] = pages
+            for i in self.pages[d].get(ecosystem, ()):
                 if (d, i) <= after:
-                    continue
-                if ecosystem and self.advisories[i]['ecosystem'] != ecosystem:
                     continue
                 if len(rows) == limit:
                     return dict(exposures=rows, has_more=True)
@@ -423,6 +476,7 @@ class Fleet:
             self.scan_deltas.clear()
             for d, packages in self.running.items():
                 if p in packages and i in self.affected(p, packages[p]):
+                    self.pages.pop(d, None)
                     self.open[d][i] = day
             return 201, {'advisory': a}
         if op == 'exploited':

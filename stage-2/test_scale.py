@@ -8,6 +8,7 @@ from threading import Lock
 from server import Journal, encode
 from model import Fleet
 from test_http import reset
+from test_latency import filtered
 
 
 def run():
@@ -44,6 +45,7 @@ def run():
     assert len(plan['upgrades']) == 300
     assert all(300 <= int(x['version'].split('.')[-1]) < 1498 for x in plan['upgrades'])
     assert elapsed < 1
+    filtered(j)
 
     lock = Lock()
 
@@ -62,6 +64,28 @@ def run():
     j.load(doc)
     print('import in %.3fs' % (time.perf_counter() - start))
     assert j.export() == doc
+
+    # A rare second ecosystem must appear after a cached miss and disappear
+    # on replacement. Reuse the same 300 deployments and 600 advisories.
+    sparse = Journal()
+    sparse.replace([encode(seed)], Fleet(seed))
+    j = sparse
+    plain = dict(package='p', version='1.0.0')
+    wren = dict(plain, ecosystem='wren')
+    for item in (plain, wren):
+        post('/releases', 'f', dict(item, day=0))
+    for i in range(600):
+        post('/advisories', 'f', dict(advisory_id=str(i), package='p', day=0,
+            ecosystem='plain' if i < 599 else 'wren', severity=90, likelihood=0,
+            ranges=[dict(introduced=None, fixed=None)]))
+    for i in range(300):
+        post(f'/deployments/{i}/scans', 's', dict(day=0, packages=[plain]))
+    filtered(j)
+    post('/deployments/99/scans', 's', dict(day=1, packages=[plain, wren]))
+    filtered(j, [dict(wren, deployment_id='99', advisory_id='599', opened_day=1,
+                      fix_by=8, overdue=False, exploited=False)])
+    post('/deployments/99/scans', 's', dict(day=2, packages=[plain]))
+    filtered(j)
 
 
 if __name__ == '__main__':

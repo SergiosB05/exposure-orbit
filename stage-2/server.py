@@ -12,7 +12,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from model import implicit_pair, Error, Fleet, ID, fields, found, require, validate
+from collections import defaultdict
+from model import implicit_pair, pair, Error, Fleet, ID, fields, found, require, validate
 
 from versions import ECOSYSTEMS
 
@@ -146,10 +147,38 @@ SCAN_ROW = re.compile(
     rb'"packages":(\[.*\])\}\](\})?')
 
 
+class Inventory(list):
+    """Keep ordered request items for exact retries and parsed versions for replay."""
+
+
+def parse_inventory(data, legacy, cache):
+    if data == b'[]':
+        return []
+    require(data.startswith(b'[{') and data.endswith(b'}]'))
+    entries = []
+    items = Inventory()
+    for token in data[2:-2].split(b'},{'):
+        cached = cache.get(token)
+        if cached is None:
+            item = decode(b'{' + token + b'}')
+            validate('scans', dict(day=0, packages=[item]), legacy)
+            entry = pair(item.get('ecosystem', 'plain'), item['package'], item['version'])
+            if len(cache) >= 32768:
+                cache.clear()
+            cached = cache[token] = item, entry
+        item, entry = cached
+        items.append(item)
+        entries.append(entry)
+    require(len({x[0] for x in entries}) == len(entries))
+    items.entries = entries
+    return items
+
+
 def restore(rows):
     fleet = None
     legacy = True
     inventories = {}
+    items = {True: {}, False: {}}
     for raw in rows:
         match = SCAN_ROW.fullmatch(raw) if fleet is not None else None
         if match:
@@ -159,8 +188,7 @@ def restore(rows):
             cache_key = legacy, data
             packages = inventories.get(cache_key)
             if packages is None:
-                packages = decode(data)
-                validate('scans', dict(day=0, packages=packages), legacy)
+                packages = parse_inventory(data, legacy, items[legacy])
                 if len(inventories) >= 2048:
                     inventories.clear()
                 inventories[cache_key] = packages
@@ -177,6 +205,7 @@ def restore(rows):
             require(legacy)
         if fleet is None:
             fleet = Fleet(event)
+            fleet.replay_history = defaultdict(list)
         else:
             caller, key, path, body, *saved = event
             require(tuple(caller) in fleet.tokens and type(key) is str and 1 <= len(key) <= 200)
@@ -184,6 +213,8 @@ def restore(rows):
             require(not legacy or op not in ('freezes', 'yanks'))
             validate(op, body, legacy)
             require(execute(fleet, event, op, target, restoring=True, legacy=legacy)[1])
+    if fleet is not None:
+        fleet.finish_replay()
     return fleet
 
 
@@ -238,13 +269,18 @@ class Journal:
             fleet = restore(rows)
         except Exception:
             raise Error(422, 'validation_failed')
-        self.replace(rows, fleet)
+        self.replace(rows, fleet, blocks)
 
-    def replace(self, rows, fleet):
+    def replace(self, rows, fleet, blocks=None):
         with self.db:
             self.db.execute('DELETE FROM events')
             self.db.executemany('INSERT INTO events(data) VALUES (?)', ((raw,) for raw in rows))
         self.rows, self.fleet = rows, fleet
+        if blocks is not None:
+            full, tail = divmod(len(rows), self.BLOCK_SIZE)
+            self.blocks = blocks[:full]
+            self.pending = rows[-tail:] if tail else []
+            return
         self.blocks, self.pending = [], []
         for raw in rows:
             self.cache(raw)
@@ -278,6 +314,8 @@ class Journal:
         except (Error, UnicodeError):
             found(not missing_target(fleet, op, target))
             raise
+        if op == 'scans':
+            body = dict(day=body['day'], packages=body['packages'])
         event = [caller, key, path, body]
         result, fresh = execute(fleet, event, op, target)
         if fresh:
