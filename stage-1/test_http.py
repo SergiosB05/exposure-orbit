@@ -62,6 +62,55 @@ def pair(v):
     return dict(package='p', version=v)
 
 
+def transfer_blocks():
+    call('_test/reset', reset, status=204)
+    release = dict(pair('1.0.0'), day=5)
+    original = call('releases', release, 'f', 201, key='release')
+    snapshot = call('_test/export')
+    compressed = base64.b64decode(snapshot['events'][0])
+    first, second = zlib.decompress(compressed).split(b'\n')
+    a, b = zlib.compress(first, 1), zlib.compress(second, 1)
+
+    def block(data):
+        return base64.b64encode(data).decode()
+
+    def reject(blocks, expected):
+        doc = dict(events=blocks, sha256=hashlib.sha256(encode(blocks)).hexdigest())
+        call('_test/import', doc, status=422, code='validation_failed')
+        assert call('summary')['day'] == 5
+        assert call('releases', release, 'f', 201, key='release') == original
+        assert call('_test/export') == expected
+
+    for data in (a + b, a + b'trailing', compressed[:-1], compressed[:2], b'', zlib.compress(b'')):
+        reject([block(data)], snapshot)
+    reject([block(a), block(b)], snapshot)
+    reject([block(compressed) + '\n'], snapshot)
+    # Nonzero padding bits can decode to exactly the original compressed bytes.
+    alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+    for data in (a, compressed):
+        encoded = block(data)
+        if encoded.endswith('='):
+            pos = len(encoded.rstrip('=')) - 1
+            alias = encoded[:pos] + alphabet[alphabet.index(encoded[pos]) + 1] + encoded[pos+1:]
+            assert base64.b64decode(alias, validate=True) == data
+            reject([alias], snapshot)
+
+    for n in range(127):
+        call('releases', dict(pair(f'2.0.{n}'), day=5), 'f', 201)
+        if n == 125:
+            full = call('_test/export')
+            assert len(full['events']) == 1
+            call('_test/import', full, status=204)
+            assert call('_test/export') == full
+    multiple = call('_test/export')
+    head, tail = multiple['events']
+    reject([head, block(base64.b64decode(tail) + b'trailing')], multiple)
+    call('_test/reset', reset, status=204)
+    call('_test/import', multiple, status=204)
+    assert call('_test/export') == multiple
+    call('releases', dict(pair('2.0.126'), day=5), 'f', 409, 'already_released')
+
+
 def boundaries():
     call('_test/reset', reset, status=204)
     for path, roles in [('tokens', 'o'), ('releases', 'f'), ('advisories', 'f'),
@@ -219,6 +268,7 @@ if __name__ == '__main__':
         db = os.path.join(tmp, 'data')
         child = start()
         try:
+            transfer_blocks()
             boundaries()
             snapshot = check()
             child.kill()

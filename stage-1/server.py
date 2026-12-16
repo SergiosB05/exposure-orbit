@@ -132,6 +132,8 @@ def restore(rows):
 
 
 class Journal:
+    BLOCK_SIZE = 128
+
     # Each row is a reset or a first completed request. Replay derives immutable
     # responses. Accepted plans retain their exact historical upgrade choices.
     def __init__(self):
@@ -148,7 +150,7 @@ class Journal:
 
     def cache(self, raw):
         self.pending.append(raw)
-        if len(self.pending) == 128:
+        if len(self.pending) == self.BLOCK_SIZE:
             self.blocks.append(self.pack(self.pending))
             self.pending = []
 
@@ -166,8 +168,17 @@ class Journal:
             blocks = doc['events']
             require(type(blocks) is list and hashlib.sha256(encode(blocks)).hexdigest() == doc['sha256'])
             rows = []
-            for block in blocks:
-                rows.extend(zlib.decompress(base64.b64decode(block, validate=True)).split(b'\n'))
+            for index, block in enumerate(blocks):
+                compressed = base64.b64decode(block, validate=True)
+                require(base64.b64encode(compressed).decode() == block)
+                stream = zlib.decompressobj()
+                data = stream.decompress(compressed)
+                # The one-shot decoder silently ignores bytes after the first stream.
+                require(stream.eof and not stream.unused_data and not stream.unconsumed_tail)
+                batch = data.split(b'\n')
+                require(all(batch) and len(batch) <= self.BLOCK_SIZE)
+                require(len(batch) == self.BLOCK_SIZE or index == len(blocks) - 1)
+                rows.extend(batch)
             fleet = restore(rows)
         except Exception:
             raise Error(422, 'validation_failed')
