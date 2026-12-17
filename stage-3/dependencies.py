@@ -23,45 +23,88 @@ def holds(bounds, v):
     return v is not None and (low is None or v >= low) and (high is None or v < high)
 
 
-def extend(deps, installed, fixed, root, targets, options, paid, budget):
-    # A broken edge touching a chosen version forces the other endpoint
-    # to move. Branch only on such endpoints and never change a fixed choice.
-    selected = fixed.copy()
+class Constraints:
+    """Compile both directions of each requirement for a single inventory."""
+    def __init__(self, deps, installed, options):
+        self.versions = {p: [v, *options.get(p, ())] for p, v in installed.items()}
+        self.domains = {}
+        self.edges = {}
+        self.incoming = defaultdict(dict)
+        for p, versions in self.versions.items():
+            mask = 1  # Unchanged packages may have broken requirements.
+            for i, v in enumerate(versions):
+                edges = deps.get((p, v), {})
+                if i and any(q not in installed for q in edges):
+                    continue
+                mask |= 1 << i
+                self.edges[p, v] = edges
+                for q, bounds in edges.items():
+                    self.incoming[q].setdefault((p, bounds), 0)
+                    self.incoming[q][p, bounds] |= 1 << i
+            self.domains[p] = mask
+        self.compiled = {}
+        self.ranges = {}
 
-    def search(p, versions, remaining):
-        for v in versions:
-            cost = int(p[0] == 'plain' or (p, v) not in paid)
-            if cost > remaining:
-                continue
-            selected[p] = v
-            needed = set()
-            valid = True
-            for src, old in installed.items():
-                for dst, bounds in deps.get((src, selected.get(src, old)), {}).items():
-                    if src not in selected and dst not in selected:
+    def restrict(self, p, v):
+        if (p, v) not in self.compiled:
+            allowed = {}
+            for q, bounds in self.edges[p, v].items():
+                if (q, bounds) not in self.ranges:
+                    self.ranges[q, bounds] = sum(1 << i for i, t in enumerate(self.versions[q])
+                                                 if holds(bounds, t))
+                allowed[q] = self.ranges[q, bounds]
+            for (q, bounds), mask in self.incoming[p].items():
+                if not holds(bounds, v):
+                    allowed[q] = allowed.get(q, self.domains[q]) & ~mask
+            self.compiled[p, v] = allowed
+        return self.compiled[p, v]
+
+    def extend(self, fixed, root, targets, paid, budget):
+        # Assigning a target narrows every unassigned neighbour in both
+        # directions. Once its installed bit disappears a move is mandatory.
+        selected = fixed.copy()
+        domains = self.domains.copy()
+        for p, v in fixed.items():
+            del domains[p]
+            for q, mask in self.restrict(p, v).items():
+                if q in domains:
+                    domains[q] &= mask
+        domains[root] &= targets
+        failed = set()
+
+        def search(current, left):
+            # All constraints on the remaining variables are captured in
+            # their masks. Equivalent partial assignments share failures.
+            key = left, tuple(current.items())
+            if key in failed:
+                return None
+            forced = [q for q, mask in current.items() if not mask & 1]
+            if not forced:
+                return selected
+            p = min(forced, key=lambda q: (current[q].bit_count(), q))
+            if current[p] and (p[0] != 'plain' or len(forced) <= left):
+                choices = current[p]
+                while choices:
+                    bit = choices & -choices
+                    choices ^= bit
+                    v = self.versions[p][bit.bit_length()-1]
+                    cost = int(p[0] == 'plain' or (p, v) not in paid)
+                    if cost > left:
                         continue
-                    if holds(bounds, selected.get(dst, installed.get(dst))):
-                        continue
-                    other = dst if src in selected else src
-                    if other in selected or other not in options:
-                        valid = False
-                        break
-                    needed.add(other)
-                if not valid:
-                    break
-            if valid:
-                if not needed:
-                    return selected
-                left = remaining - cost
-                if sum(q[0] == 'plain' or not any((q, t) in paid for t in options[q])
-                       for q in needed) <= left:
-                    q = min(needed, key=lambda x: (len(options[x]), x))
-                    if search(q, options[q], left):
+                    child = current.copy()
+                    del child[p]
+                    for q, mask in self.restrict(p, v).items():
+                        if q in child:
+                            child[q] &= mask
+                    selected[p] = v
+                    if search(child, left-cost):
                         return selected
-            del selected[p]
-        return None
+                    del selected[p]
+            if len(failed) < 8192:
+                failed.add(key)
+            return None
 
-    return search(root, targets, budget)
+        return search(domains, budget)
 
 
 def joint_plan(fleet, day, slots):
@@ -111,6 +154,8 @@ def joint_plan(fleet, day, slots):
     chosen, paid = defaultdict(dict), set()
     patterns = {d: tuple(sorted(fleet.running[d].items())) for d in domains}
     cache = {}
+    graphs = {}
+    target_masks = {}
     left = slots
     # A later purchase may unlock a previously unaffordable shared bundle.
     while True:
@@ -125,8 +170,16 @@ def joint_plan(fleet, day, slots):
             key = (patterns[d], tuple(fixed.items()), p, min(left, len(installed)),
                    0 if p[0] == 'plain' else len(paid))
             if key not in cache:
-                cache[key] = extend(fleet.dependencies, installed, fixed, p, fixes[p, installed[p]],
-                                    domains[d], paid, left)
+                pattern = patterns[d]
+                if pattern not in graphs:
+                    graphs[pattern] = Constraints(fleet.dependencies, installed, domains[d])
+                graph = graphs[pattern]
+                source = p, installed[p]
+                if source not in target_masks:
+                    valid = set(fixes[source])
+                    target_masks[source] = sum(1 << i for i, v in enumerate(graph.versions[p])
+                                               if v in valid)
+                cache[key] = graph.extend(fixed, p, target_masks[source], paid, left)
             result = cache[key]
             if result is None:
                 continue

@@ -1,6 +1,6 @@
 """Historical reads over immutable deployment records and compact scan masks."""
 from bisect import bisect_right
-from collections import defaultdict
+from collections import defaultdict, OrderedDict
 from dependencies import sources
 
 
@@ -17,8 +17,36 @@ class History:
             for n in range(7):
                 if a['severity'] & (1 << n):
                     self.severity[n] |= bit
-        self.versions = {}
+        self.versions = {p: {v: sum(self.bits[i] for i in ids) for v, ids in releases.items()}
+                         for p, releases in fleet.coverage.items()}
         self.scans = defaultdict(list)
+
+        self.details = OrderedDict()
+        self.graphs = OrderedDict()
+
+    def inventory(self, d, n, day):
+        # Scans are append-only. A later metadata change cannot change the
+        # spelling or dependency graph of this scan, even on the same day.
+        key = d, n
+        if key in self.details:
+            self.details.move_to_end(key)
+            return self.details[key]
+        running = self.fleet.scans[d][n-1][1]
+        pattern = tuple(running.items())
+        if pattern in self.graphs:
+            self.graphs.move_to_end(pattern)
+            via = self.graphs[pattern]
+        else:
+            via = sources(running, self.fleet.dependencies)
+            if len(self.graphs) >= 512:
+                self.graphs.popitem(last=False)
+            self.graphs[pattern] = via
+        spelling = {(x['ecosystem'], x['package']): x['version']
+                    for x in self.fleet.record_at(d, day)['packages']}
+        if len(self.details) >= 1024:
+            self.details.popitem(last=False)
+        self.details[key] = via, spelling
+        return via, spelling
 
     def masks(self, d, end):
         masks = self.scans[d]
@@ -26,12 +54,13 @@ class History:
         for n in range(len(masks), end):
             mask = 0
             for p, v in scans[n][1].items():
-                key = p, v
-                bits = self.versions.get(key)
-                if bits is None:
+                try:
+                    mask |= self.versions[p][v]
+                except KeyError:
+                    # Releases can arrive after this advisory index was built.
                     bits = sum(self.bits[i] for i in self.fleet.coverage[p][v])
-                    self.versions[key] = bits
-                mask |= bits
+                    self.versions.setdefault(p, {})[v] = bits
+                    mask |= bits
             masks.append(mask)
         return masks
 
@@ -115,9 +144,7 @@ class Past:
             if not active:
                 continue
             scans = fleet.scans[d]
-            via = sources(scans[n-1][1], fleet.dependencies)
-            spelling = {(x['ecosystem'], x['package']): x['version']
-                        for x in fleet.record_at(d, self.day)['packages']}
+            via, spelling = self.index.inventory(d, n, self.day)
             starts = {}
             held = active
             for k in range(n-1, -1, -1):

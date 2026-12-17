@@ -48,7 +48,8 @@ whenever a candidate breaks an incoming or outgoing constraint. It branches
 on required supporting changes, tests the simultaneous result, and revisits
 candidates after new shared targets become available. Equivalent versions
 are grouped by advisory coverage, outgoing edges and incoming range boundaries.
-The search can be exponential for adversarial dependency graphs.
+The search narrows version masks in both directions and remembers failed
+combinations of remaining masks and slot budget. It can be exponential for adversarial dependency graphs.
 The planner fills remaining slots with eligible fixes even at zero weight.
 
 For local tests use Python 3.13 from this directory and run
@@ -63,6 +64,11 @@ the frozen sibling directory. For the optional browser test install
 Playwright for Node and WebKit, then run `python -B test_browser.py`.
 This uses a temporary local server with 60 exposures. Browser test
 dependencies are separate from the service image.
+
+Run `python -B test_branching.py` for branching dependency chains, tight
+budgets, cycles and 50 historical pages with 20 top-level sources per row.
+The service caches up to 1,024 scan details and 512 inventory graphs per
+historical index, which is rebuilt when advisories are added.
 
 Run `python -B test_stage3.py` for dependencies, historical reads, Stage 2
 migration and restart. Run `python -B test_oracle.py` to enumerate small
