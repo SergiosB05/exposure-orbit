@@ -67,8 +67,14 @@ dependencies are separate from the service image.
 
 Run `python -B test_branching.py` for branching dependency chains, tight
 budgets, cycles and 50 historical pages with 20 top-level sources per row.
-The service caches up to 1,024 scan details and 512 inventory graphs per
-historical index, which is rebuilt when advisories are added.
+Run `python -B test_varied.py` for cycles with different installed versions
+and release ranges, 15,000 distinct scans, and randomized graph comparisons.
+Planning compares ranges by the released versions they admit. Before searching
+tight plain budgets it counts transitive dependencies that must also move.
+History uses one bit per release to find installed parents and traces only
+the requested packages back to their roots. Each historical index caches
+up to 1,024 scan details and 4,096 root lists. New releases trigger a graph
+rebuild on the next historical exposure query.
 
 Run `python -B test_stage3.py` for dependencies, historical reads, Stage 2
 migration and restart. Run `python -B test_oracle.py` to enumerate small

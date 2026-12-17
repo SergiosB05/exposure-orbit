@@ -1,7 +1,6 @@
 """Historical reads over immutable deployment records and compact scan masks."""
 from bisect import bisect_right
 from collections import defaultdict, OrderedDict
-from dependencies import sources
 
 
 class History:
@@ -22,31 +21,77 @@ class History:
         self.scans = defaultdict(list)
 
         self.details = OrderedDict()
-        self.graphs = OrderedDict()
+        self.parents = defaultdict(int)
+        self.names = {}
+        self.root_names = {}
+        self.edges = {}
+        self.catalog_size = -1
+
+    def compile_edges(self):
+        # Each release gets a single bit. Scans select one bit per installed
+        # package, so all incoming edges can be filtered in one intersection.
+        packages = {}
+        releases = {}
+        for p, versions in self.fleet.ordered.items():
+            mask = 0
+            for v in versions:
+                bit = 1 << len(releases)
+                releases[p, v] = bit
+                self.names[bit] = p
+                mask |= bit
+            packages[p] = mask
+        self.parents.clear()
+        self.root_names.clear()
+        self.details.clear()
+        for (p, v), bit in releases.items():
+            targets = 0
+            for q in self.fleet.dependencies.get((p, v), ()):
+                self.parents[q] |= bit
+                targets |= packages.get(q, 0)
+            self.edges.setdefault(p, {})[v] = bit, targets
+        self.catalog_size = sum(map(len, self.fleet.ordered.values()))
 
     def inventory(self, d, n, day):
-        # Scans are append-only. A later metadata change cannot change the
-        # spelling or dependency graph of this scan, even on the same day.
         key = d, n
         if key in self.details:
             self.details.move_to_end(key)
             return self.details[key]
-        running = self.fleet.scans[d][n-1][1]
-        pattern = tuple(running.items())
-        if pattern in self.graphs:
-            self.graphs.move_to_end(pattern)
-            via = self.graphs[pattern]
-        else:
-            via = sources(running, self.fleet.dependencies)
-            if len(self.graphs) >= 512:
-                self.graphs.popitem(last=False)
-            self.graphs[pattern] = via
+        installed = required = 0
+        for p, v in self.fleet.scans[d][n-1][1].items():
+            bit, targets = self.edges[p][v]
+            installed |= bit
+            required |= targets
         spelling = {(x['ecosystem'], x['package']): x['version']
                     for x in self.fleet.record_at(d, day)['packages']}
         if len(self.details) >= 1024:
             self.details.popitem(last=False)
-        self.details[key] = via, spelling
-        return via, spelling
+        self.details[key] = installed, installed & ~required, spelling, {}
+        return self.details[key]
+
+    def sources(self, p, installed, roots):
+        # Walk only non-root ancestors. Stop on visited nodes even in cycles.
+        if not self.parents[p] & installed:
+            return [p[1]]
+        seen = self.parents[p] & installed
+        todo = seen & ~roots
+        while todo:
+            bit = todo & -todo
+            todo ^= bit
+            more = self.parents[self.names[bit]] & installed & ~seen
+            seen |= more
+            todo |= more & ~roots
+        key = seen & roots
+        if key not in self.root_names:
+            names = []
+            bits = key
+            while bits:
+                bit = bits & -bits
+                names.append(self.names[bit][1])
+                bits ^= bit
+            if len(self.root_names) >= 4096:
+                self.root_names.clear()
+            self.root_names[key] = sorted(names)
+        return self.root_names[key]
 
     def masks(self, d, end):
         masks = self.scans[d]
@@ -137,6 +182,8 @@ class Past:
 
     def exposures(self, team, only, after, limit, ecosystem):
         fleet = self.index.fleet
+        if self.index.catalog_size != sum(map(len, fleet.ordered.values())):
+            self.index.compile_edges()
         rows = []
         for d, n, masks, active in self.deployments(team, only, after[0], ecosystem):
             if d == after[0]:
@@ -144,7 +191,7 @@ class Past:
             if not active:
                 continue
             scans = fleet.scans[d]
-            via, spelling = self.index.inventory(d, n, self.day)
+            installed, roots, spelling, via = self.index.inventory(d, n, self.day)
             starts = {}
             held = active
             for k in range(n-1, -1, -1):
@@ -165,6 +212,8 @@ class Past:
                 i = self.index.ids[bit.bit_length()-1]
                 a = fleet.advisories[i]
                 p = a['ecosystem'], a['package']
+                if p not in via:
+                    via[p] = self.index.sources(p, installed, roots)
                 opened = max(starts[bit], a['published_day'])
                 due = opened + self.delay(a['severity'])
                 rows.append(dict(deployment_id=d, advisory_id=i, ecosystem=p[0], package=p[1],

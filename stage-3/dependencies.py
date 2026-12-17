@@ -1,6 +1,6 @@
 """Installed dependency graphs and simultaneous patch selection."""
 from collections import defaultdict
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 
 
 def sources(running, requirements):
@@ -117,6 +117,9 @@ def joint_plan(fleet, day, slots):
         for dst, bounds in edges.items():
             boundaries[dst].update(x for x in bounds if x is not None)
     cuts = {p: sorted(values) for p, values in boundaries.items()}
+    # Resolve each outgoing interval to the exact slice of released versions.
+    # This includes yanked releases because scans may still contain them.
+    classes = {}
     representatives = {}
     candidates = []
     domains = {}
@@ -133,10 +136,15 @@ def joint_plan(fleet, day, slots):
                 # The newest can be shared everywhere the older one can be used.
                 unique = {}
                 for v in reversed(fleet.ordered[p]):
+                    outgoing = []
+                    for q, (lo, hi) in fleet.dependencies.get((p, v), {}).items():
+                        values = fleet.ordered.get(q, ())
+                        outgoing.append((q, bisect_left(values, lo) if lo is not None else 0,
+                                         bisect_left(values, hi) if hi is not None else len(values)))
+                    signature = (bisect_right(cuts.get(p, ()), v), frozenset(outgoing),
+                                 frozenset(fleet.coverage[p][v]))
+                    classes[p, v] = signature
                     if (p, v) not in fleet.yanked:
-                        signature = (bisect_right(cuts.get(p, ()), v),
-                                     frozenset(fleet.dependencies.get((p, v), {}).items()),
-                                     frozenset(fleet.coverage[p][v]))
                         unique.setdefault(signature, v)
                 representatives[p] = sorted(unique.values(), key=costs[p].get)
             key = p, old
@@ -152,10 +160,61 @@ def joint_plan(fleet, day, slots):
                 candidates.append((-gain * scale, d, p))
     candidates.sort()
     chosen, paid = defaultdict(dict), set()
-    patterns = {d: tuple(sorted(fleet.running[d].items())) for d in domains}
+    # Two installed versions can share search results only when their
+    # compatibility, exposures and exact newer target lists all agree.
+    labels = {}
+    identities = {}
+    for (p, old), newer in options.items():
+        labels[p, old] = identities.setdefault((p, classes[p, old], tuple(newer)), len(identities))
+    patterns = {d: tuple(sorted(labels[item] for item in fleet.running[d].items())) for d in domains}
     cache = {}
     graphs = {}
     target_masks = {}
+    # If every newer choice requires moving another installed package,
+    # its cost is unavoidable. Compute transitive closure before searching
+    # individual roots, even for inventories with distinct version domains.
+    common = {}
+    lower = {}
+
+    def minimum_moves(d, root):
+        pattern = patterns[d]
+        if pattern not in lower:
+            running = fleet.running[d]
+            bits = {p: 1 << i for i, p in enumerate(running)}
+            moves = bits.copy()
+            for p, old in running.items():
+                key = p, old
+                if key not in common:
+                    # An envelope may include gaps. This only weakens the
+                    # lower bound, leaving exact tests to the search.
+                    bounds = None
+                    for v in options[key]:
+                        edges = fleet.dependencies.get((p, v), {})
+                        if bounds is None:
+                            bounds = edges.copy()
+                        else:
+                            for q in list(bounds):
+                                if q not in edges:
+                                    del bounds[q]
+                                    continue
+                                a, b = bounds[q]
+                                c, e = edges[q]
+                                bounds[q] = (None if a is None or c is None else min(a, c),
+                                             None if b is None or e is None else max(b, e))
+                        if not bounds:
+                            break
+                    common[key] = bounds or {}
+                for q, interval in common[key].items():
+                    if q in running and not holds(interval, running[q]):
+                        moves[p] |= bits[q]
+            for q, bit in bits.items():
+                reach = moves[q]
+                for p, mask in moves.items():
+                    if mask & bit:
+                        moves[p] |= reach
+            lower[pattern] = {p: mask.bit_count() for p, mask in moves.items()}
+        return lower[pattern][root]
+
     left = slots
     # A later purchase may unlock a previously unaffordable shared bundle.
     while True:
@@ -167,6 +226,9 @@ def joint_plan(fleet, day, slots):
             # Requirements stay within one ecosystem. Other purchases cannot
             # affect the feasibility of this extension.
             fixed = {q:v for q,v in chosen[d].items() if q[0] == p[0]}
+            if (p[0] == 'plain' and left + len(fixed) < len(installed)
+                    and minimum_moves(d, p) > left + len(fixed)):
+                continue
             key = (patterns[d], tuple(fixed.items()), p, min(left, len(installed)),
                    0 if p[0] == 'plain' else len(paid))
             if key not in cache:
