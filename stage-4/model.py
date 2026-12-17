@@ -272,7 +272,9 @@ class Fleet:
                 entries = getattr(items, 'entries', None)
                 if entries is None:
                     entries = [pair(x.get('ecosystem', 'plain'), x['package'], x['version']) for x in items]
-                new = {p: v for p, v, _ in entries}
+                    new = {p: v for p, v, _ in entries}
+                else:
+                    new = items.running
                 require(all(v in self.releases.get(p, ()) for p, v in new.items()), 409, 'unknown_release')
                 packages = [x for _, _, x in sorted(entries)]
                 if hasattr(items, 'entries'):
@@ -307,7 +309,7 @@ class Fleet:
             if self.dependencies:
                 self.history.compile_edges()
             for d, scans in self.scans.items():
-                self.history.masks(d, len(scans))
+                self.history.stream(d, len(scans), None, self.day)
                 if self.dependencies:
                     self.history.graph_masks[d] = [self.history.graph(x[1]) for x in scans]
 
@@ -456,6 +458,8 @@ class Fleet:
                 self.index.pop(p, None)
                 return 200, {'yank': dict(b, ecosystem=p[0], version=self.releases[p][v])}
             require(v not in self.releases[p], 409, 'already_released')
+            # A late scan can name this release before an amendment.
+            self.history = None
             self.releases[p][v] = b['version']
             self.index.pop(p, None)
             insort(self.ordered[p], v)

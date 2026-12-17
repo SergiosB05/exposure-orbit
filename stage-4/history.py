@@ -20,22 +20,53 @@ class History:
         self.scans = defaultdict(list)
 
         self.streams = {}
-        self.changes = []
-        self.dynamic = defaultdict(list)
         self.graph_masks = defaultdict(list)
-        for i, events in fleet.revisions.items():
-            if len(events) > 1:
-                self.dynamic[(events[0][2]['ecosystem'], events[0][2]['package'])].append(i)
-                for day, seq, a in events:
-                    self.changes.append((day, seq, self.bits[i], (a['ecosystem'], a['package']), a))
-        self.changes.sort()
-        self.version_history = {p: {} for p in self.dynamic}
+        self.compile_changes()
         self.details = OrderedDict()
         self.parents = defaultdict(int)
         self.names = {}
         self.root_names = {}
         self.edges = {}
         self.catalog_size = -1
+
+    def compile_changes(self):
+        # Work backwards from current coverage. One shared lookup table per
+        # batch avoids a binary search per installed package per scan.
+        from model import contains
+        events = []
+        for i, revisions in self.fleet.revisions.items():
+            for previous, (day, seq, a) in zip(revisions, revisions[1:]):
+                if a['withdrawn_day'] is not None or previous[2]['ranges'] != a['ranges']:
+                    events.append((day, seq, self.bits[i], previous[2]))
+        self.changes = []
+        table = self.versions
+        self.tables = [table]
+        events.sort()
+        while events:
+            day, seq = events[-1][:2]
+            before = table.copy()
+            touched = {}
+            # Consecutive requests on one day have no intervening scan.
+            # Remember every bit that ever toggled, even if it ended back
+            # where it started. Such an exposure cannot be continuous.
+            while events and events[-1][:2] == (day, seq):
+                _, _, bit, old = events.pop()
+                p = package_key(old)
+                for v, mask in before.get(p, {}).items():
+                    if bool(mask & bit) != contains(old, v):
+                        if p not in touched:
+                            before[p] = before[p].copy()
+                            touched[p] = defaultdict(int)
+                        before[p][v] = mask ^ bit
+                        touched[p][v] |= bit
+                seq -= 1
+            if touched:
+                self.changes.append(((day, seq+1), touched))
+                self.tables.append(before)
+                table = before
+        self.changes.reverse()
+        self.tables.reverse()
+        self.dates = [moment for moment, _ in self.changes]
 
     def invalidate(self, d):
         self.scans.pop(d, None)
@@ -59,7 +90,6 @@ class History:
             if size == len(scans):
                 n = bisect_right(days, read_day, key=lambda x: x[0])
                 return days, values, n, indices[n-1] if n else 0
-        from model import contains
         days, values, indices = [], [], []
         running = {}
         pos = active = last = 0
@@ -67,17 +97,25 @@ class History:
         # can close and reopen an exposure between scans on the same day.
         def advance(moment):
             nonlocal pos, active
-            while pos < len(self.changes) and self.changes[pos][:2] < moment:
-                day, seq, bit, p, a = self.changes[pos]
+            while pos < len(self.changes) and self.dates[pos] < moment:
+                (day, _), touched = self.changes[pos]
                 pos += 1
-                if a['withdrawn_day'] is None and p in running and contains(a, running[p]):
-                    active |= bit
-                else:
-                    active &= ~bit
-                if last and active != values[-1]:
-                    days.append((day,))
-                    values.append(active)
-                    indices.append(last)
+                if not last:
+                    continue
+                changed = added = 0
+                table = self.tables[pos]
+                for p, versions in touched.items():
+                    v = running.get(p)
+                    bits = versions.get(v)
+                    if bits:
+                        changed |= bits
+                        added |= table[p][v] & bits
+                for state in (active & ~changed, (active & ~changed) | added):
+                    if active != state:
+                        active = state
+                        days.append((day,))
+                        values.append(active)
+                        indices.append(last)
 
         for j, scan in enumerate(scans):
             if filtered and j >= end:
@@ -170,43 +208,15 @@ class History:
             required |= targets
         return installed, required
 
-    def coverage_at(self, p, v, moment):
-        # Compile each revised release once. Then even many overlapping
-        # amendments cost a single binary search per installed package.
-        from model import contains
-        cache = self.version_history[p]
-        if v not in cache:
-            mask = self.versions[p][v]
-            events = []
-            for i in self.dynamic[p]:
-                bit = self.bits[i]
-                mask &= ~bit
-                for day, seq, a in self.fleet.revisions[i]:
-                    events.append(((day, seq), bit, a['withdrawn_day'] is None and contains(a, v)))
-            dates, values = [], [mask]
-            for date, bit, inside in sorted(events):
-                mask = mask | bit if inside else mask & ~bit
-                dates.append(date)
-                values.append(mask)
-            cache[v] = dates, values
-        dates, values = cache[v]
-        return values[bisect_right(dates, moment)]
-
     def masks(self, d, end):
         masks = self.scans[d]
         scans = self.fleet.scans[d]
         for n in range(len(masks), end):
             mask = 0
-            for p, v in scans[n][1].items():
-                try:
-                    bits = self.versions[p][v]
-                except KeyError:
-                    # Releases can arrive after this advisory index was built.
-                    bits = sum(self.bits[i] for i in self.fleet.coverage[p][v])
-                    self.versions.setdefault(p, {})[v] = bits
-                if p in self.dynamic:
-                    bits = self.coverage_at(p, v, (scans[n][0], scans[n][2]))
-                mask |= bits
+            day, running, seq, *_ = scans[n]
+            table = self.tables[bisect_right(self.dates, (day, seq))]
+            for p, v in running.items():
+                mask |= table[p][v]
             masks.append(mask)
         return masks
 

@@ -64,6 +64,25 @@ def check(seed):
             assert past.totals()['risk'] == risk
 
 
+def new_release_backfill():
+    f = Fleet(reset)
+    item = dict(package='p', version='1.0.0')
+    covered = [dict(introduced=None, fixed='2.0.0')]
+    f.apply('advisories', None, dict(day=0, package='p', advisory_id='A',
+                                     severity=90, likelihood=0, ranges=covered), None)
+    f.apply('amendments', 'A', dict(day=9, ranges=[dict(introduced=None, fixed='1.0.0')]), None)
+    f.apply('amendments', 'A', dict(day=9, ranges=covered), None)
+    f.day = 10
+    assert f.at(9).totals()['risk'] == 0
+    f.apply('releases', None, dict(day=10, **item), None)
+    f.apply('scans', 'd', dict(day=0, packages=[item]), None)
+    assert f.at(8, 9).totals()['risk'] == 0
+    assert f.at(8).totals()['risk'] == 900
+    assert f.at(9).totals()['risk'] == 180
+    assert f.at(9).exposures(None, None, ('', ''), 1, None)['exposures'][0]['opened_day'] == 9
+
+
+new_release_backfill()
 for seed in range(20):
     check(seed)
 print('7020 (as_of, known) pairs matched ordered-event replay')

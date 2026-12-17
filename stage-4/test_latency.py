@@ -58,7 +58,7 @@ def filtered(journal, expected=None):
         assert max(durations) < 1
 
 
-def varied(prefix='scan/', all_roles=False, stage='v4', disk=False):
+def varied(prefix='scan/', all_roles=False, stage='v4', disk=False, revisions=(), changing=False):
     os.environ['EXPOSURE_DB'] = ':memory:'
     seed = dict(reset, teams=[dict(team_id=str(i), token=str(i)) for i in range(20)],
                 deployments=[dict(deployment_id=str(d), team_id=str(d % 20), criticality=2,
@@ -83,15 +83,28 @@ def varied(prefix='scan/', all_roles=False, stage='v4', disk=False):
     rng = random.Random(23)
     active = {}
     counts = {}
+    cutoff = 15
     for day in range(180):
+        installed = {}
         for d in range(300):
             items = [rng.choice(options) for options in releases[:30]]
             for n, item in enumerate(items):
-                if int(item['version'].split('.')[-1]) < 15:
+                installed[d, n] = int(item['version'].split('.')[-1])
+                if installed[d, n] < cutoff:
                     active.setdefault((d, n), day)
                 else:
                     active.pop((d, n), None)
             add(f'/deployments/{d}/scans', dict(day=day, packages=items), 'scanner')
+        if day in revisions:
+            cutoff = 10 if changing and cutoff == 15 else 15
+            for i in range(600):
+                add(f'/advisories/{i}/amendments', dict(day=day, ranges=[
+                    dict(introduced=str(int(day == 90)), fixed=f'1.0.{cutoff}')]))
+            for pair, version in installed.items():
+                if version < cutoff:
+                    active.setdefault(pair, day)
+                else:
+                    active.pop(pair, None)
         counts[day] = len(active)*20, sum(start < day-7 for start in active.values())*20
     journal = Journal()
     journal.replace(rows, None)
@@ -114,7 +127,9 @@ def varied(prefix='scan/', all_roles=False, stage='v4', disk=False):
                 elapsed, restored = request(test_http.port, '/_test/export')
                 assert restored == doc
                 peak, summary = request(test_http.port, '/summary')
-                assert summary['day'] == 179 and summary['open_exposures'] == len(active)*20
+                count, late = counts[179]
+                assert summary == dict(day=179, open_exposures=count, overdue=late,
+                                       exploited_open=0, risk=180*(count+4*late))
                 print('disk restart %.3fs, export %.3fs, first summary %.3fs' % (startup, elapsed, peak))
                 assert startup < 60 and duration < 10 and max(elapsed, peak) < 1
             finally:
@@ -127,10 +142,11 @@ def varied(prefix='scan/', all_roles=False, stage='v4', disk=False):
         duration, restored = request(port, '/_test/export')
         print('export %.3fs' % duration)
         assert restored == doc and duration < 1
-        _, summary = request(port, '/summary')
+        first, summary = request(port, '/summary')
+        print('first summary %.3fs' % first, flush=True)
         assert summary['day'] == 179 and summary['open_exposures'] == len(active)*20
         assert summary['overdue'] == sum(day < 172 for day in active.values())*20
-        assert elapsed < 10
+        assert elapsed < 10 and first < 1
         if stage == 'v4':
             barrier = threading.Barrier(50)
             def read(day):
@@ -144,6 +160,14 @@ def varied(prefix='scan/', all_roles=False, stage='v4', disk=False):
                 peak = max(pool.map(read, range(129, 179)))
             print('50 distinct historical summaries, max %.3fs' % peak)
             assert peak < 1
+
+
+def amendment_regressions():
+    prefix = 'scan/' + chr(34) + chr(92) + chr(233)
+    varied(prefix, True, revisions=(90,))
+    varied(prefix, True, revisions=(45, 90, 135))
+    varied(prefix, True, revisions=(45, 90, 135), changing=True)
+    varied(prefix, True, revisions=(45, 90, 135), changing=True, disk=True)
 
 
 if __name__ == '__main__':

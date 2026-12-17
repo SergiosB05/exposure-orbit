@@ -97,6 +97,12 @@ examples measure specific synthetic workloads only.
 Run `python -B test_stage4.py` for the frozen Stage 3 migration, abrupt disk
 recovery, retry concurrency, amendments, flags, acceptance, and late scans.
 Run `python -B test_moments.py` for a comparison against direct event replay.
+Run `python -B -c "from test_latency import amendment_regressions; amendment_regressions()"`
+to time full imports with escaped keys, revisions on one or three days,
+changing coverage, the first summary, 50 concurrent historical summaries
+and disk recovery. Replay shares version coverage tables between scans.
+Each consecutive batch of same-day range edits records every interrupted
+exposure so a close and reopen in the batch resets its opening day.
 For a large disk-backed import and abrupt restart use
 `python -B -c "from test_latency import varied; varied('scan/'+chr(34)+chr(92)+chr(233), True, disk=True)"`.
 Run the checks sequentially. The local timing scripts do not impose Docker

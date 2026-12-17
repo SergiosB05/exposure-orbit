@@ -1,5 +1,6 @@
 """HTTP adapter and crash-safe journal. A committed event precedes every acknowledgement."""
 import base64
+import gc
 import hashlib
 import json
 import os
@@ -205,12 +206,26 @@ def parse_inventory(data, legacy, cache):
         item, entry = cached
         items.append(item)
         entries.append(entry)
-    require(len({x[0] for x in entries}) == len(entries))
+    items.running = {p: v for p, v, _ in entries}
+    require(len(items.running) == len(entries))
     items.entries = entries
     return items
 
 
 def restore(rows):
+    if len(rows) < 3000 or not gc.isenabled():
+        return replay(rows)
+    # Large restores run at startup or under the journal lock. Avoid
+    # repeatedly tracing retained retry records while building the index.
+    gc.disable()
+    try:
+        return replay(rows)
+    finally:
+        gc.collect()
+        gc.enable()
+
+
+def replay(rows):
     fleet = None
     stage = 1
     inventories = {}
