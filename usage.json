@@ -1,0 +1,15 @@
+{
+  "workspace": "C:\\Users\\sergi\\dark-factory\\band-work\\exposure-orbit",
+  "sessions": 3,
+  "models": {
+    "gpt-6.3-astra": {
+      "input": 2151186,
+      "cache_write": 0,
+      "cache_read": 76854313,
+      "output": 167377,
+      "first": "2026-12-16T13:47:49.684Z",
+      "last": "2026-12-17T17:37:24.091Z",
+      "sessions": 3
+    }
+  }
+}
