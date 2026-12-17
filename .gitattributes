@@ -1,0 +1,4 @@
+# Preserve the original evidence bytes on Windows and Unix checkouts.
+/room.json -text
+/usage.json -text
+/mandates/*.md -text
