@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Exposure · Fleet overview</title>
+<link rel="icon" href="data:,">
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f2f5f4;color:#142e31;font:15px system-ui,sans-serif}
+header{background:#102e32;color:white;padding:22px 6%;display:flex;align-items:center;gap:12px}
+.logo{width:26px;height:26px;border:6px double #6ae3bd;border-radius:50%;box-shadow:inset 0 0 0 3px #102e32;background:#6ae3bd}
+header b{font-size:21px;letter-spacing:-.7px}header span:last-child{margin-left:auto;color:#b1cec9;font:12px monospace;letter-spacing:2px}
+main{width:min(1120px,90%);margin:48px auto}h1{font-size:clamp(30px,5vw,46px);margin:0 0 24px;letter-spacing:-1.6px}
+form,.bar{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+input,button,select{font:inherit;border:1px solid #c7d4d2;border-radius:7px;padding:11px 15px;background:white;color:inherit}
+input{width:min(100%,320px)}button{cursor:pointer;font-weight:600}button[type=submit]{color:white;background:#096855;border-color:#096855}
+button:hover{filter:brightness(.92)}:focus-visible{outline:3px solid #47bba4}
+#metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:12px;margin:34px 0}
+article,.table{background:white;border:1px solid #dce5e3;border-radius:12px;overflow:auto}
+article{padding:20px;font-size:13px;color:#516b6d}article b{display:block;color:#112f32;font-size:31px;margin-top:8px;font-variant-numeric:tabular-nums}
+article:last-child{background:#133e40;color:#b5dcd5}article:last-child b{color:#7eeac9}
+.bar{justify-content:space-between;margin-bottom:12px}.bar h2{margin:0;letter-spacing:-.7px}
+.row{display:grid;grid-template-columns:1.4fr 1.3fr 1fr .65fr .7fr;min-width:720px;gap:14px;align-items:center;padding:16px 21px;border-top:1px solid #e6edeb;font:14px monospace;overflow-wrap:anywhere}
+.head{font:600 12px system-ui;background:#e6eeec;color:#4e6667;border:0}
+small{display:block;margin-top:4px;color:#617474}.state{justify-self:start;border-radius:20px;padding:5px 10px;background:#d9f6ec;color:#116150;font:600 12px system-ui}
+.overdue{background:#fff1cf;color:#8e5500}.exploited,#error{background:#ffe5e2;color:#952c28}#error{padding:15px;border-radius:8px}
+#empty{padding:0 20px;color:#516b6d}
+</style></head>
+<body><header><span class="logo"></span><b>Exposure</b><span>OPERATIONS</span></header>
+<main><h1>Fleet overview</h1>
+<form id="access"><input type="text" autocomplete="off" spellcheck="false" aria-label="Operations token" placeholder="Operations token" id="token" data-testid="dashboard-token">
+<button type="submit" data-testid="dashboard-open">Open fleet</button>
+<button type="button" id="refresh" data-testid="dashboard-refresh">Refresh</button></form>
+<p id="error" hidden role="alert" data-testid="dashboard-error">Unable to read the fleet. Check your operations token and try again.</p>
+<section id="fleet" hidden><div id="metrics"></div>
+<div class="bar"><h2>Open exposures</h2>
+<select id="filter" aria-label="Ecosystem" data-testid="exposures-ecosystem"><option value="">All ecosystems</option><option>crane</option><option>heron</option><option>plain</option><option>wren</option></select></div>
+<div class="table"><div class="row head"><span>Deployment / advisory</span><span>Package</span><span>Version</span><span>Fix by day</span><span>State</span></div>
+<div id="rows" data-testid="exposures"></div><p id="empty">No open exposures</p></div></section></main>
+<script>
+const el = id => document.getElementById(id)
+let request = 0, token = ''
+function field(tag, id, text) {
+  const node = document.createElement(tag)
+  node.dataset.testid = id
+  node.textContent = text
+  return node
+}
+function row(x) {
+  const id = 'exposure-' + x.deployment_id + '/' + x.advisory_id
+  const node = field('div', id, '')
+  node.className = 'row'
+  const name = document.createElement('span')
+  name.textContent = x.deployment_id
+  const advisory = document.createElement('small')
+  advisory.textContent = x.advisory_id
+  name.append(advisory)
+  const state = x.exploited ? 'exploited' : x.overdue ? 'overdue' : 'open'
+  const badge = field('span', id + '-state', state)
+  badge.className = 'state ' + state
+  node.append(name, field('span', id + '-package', x.ecosystem + ' ' + x.package),
+    field('span', id + '-version', x.version), field('span', id + '-due', x.fix_by), badge)
+  return node
+}
+async function load() {
+  const serial = ++request
+  const headers = {Authorization: 'Bearer ' + token}
+  const filter = el('filter').value
+  el('fleet').hidden = el('error').hidden = true
+  el('metrics').replaceChildren()
+  el('rows').replaceChildren()
+  async function get(path) {
+    const response = await fetch(path, {headers, cache:'no-store'})
+    if (!response.ok) throw Error()
+    // The API permits day values beyond JavaScript's safe integer range.
+    const text = await response.text()
+    return JSON.parse(text.replace(/("(?:day|fix_by)"\s*:\s*)(\d+)/g, '$1"$2"'))
+  }
+  try {
+    const summary = await get('/summary')
+    const data = await get('/exposures?limit=50' + (filter ? '&ecosystem=' + filter : ''))
+    if (serial !== request) return
+    const labels = {day:'Day',open_exposures:'Open exposures',overdue:'Overdue',exploited_open:'Exploited',risk:'Fleet risk'}
+    for (const [k,label] of Object.entries(labels)) {
+      const tile = document.createElement('article')
+      tile.append(label, field('b','summary-' + k.replaceAll('_','-'),summary[k]))
+      el('metrics').append(tile)
+    }
+    el('rows').replaceChildren(...data.exposures.map(row))
+    el('empty').hidden = data.exposures.length > 0
+    el('fleet').hidden = false
+  } catch {
+    if (serial === request) el('error').hidden = false
+  }
+}
+el('access').onsubmit = event => {event.preventDefault(); token = el('token').value; load()}
+el('refresh').onclick = load
+el('filter').onchange = load
+</script></body></html>
