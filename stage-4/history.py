@@ -81,18 +81,50 @@ class History:
         # outside the knowledge prefix. Preserve original indices for via.
         scans = self.fleet.scans[d]
         masks = self.masks(d, len(scans) if self.changes else end)
-        filtered = (known is not None and known < self.fleet.day and any(
-            day <= read_day and receipt > known for day, receipt in self.fleet.late.get(d, ())))
-        if not self.changes and not filtered:
+        if known is not None and known < self.fleet.day and self.fleet.late.get(d):
+            # A scan dated at or before known-14 must have arrived by
+            # known. Find the first omitted scan in the remaining window.
+            start = bisect_right(scans, known-14, hi=end, key=lambda x: x[0])
+            while start < end and scans[start][3] <= known:
+                start += 1
+            if start < end:
+                return self.prefix(d, scans, masks, start, end, known, read_day)
+        if not self.changes:
             return scans, masks, end, end
-        if not filtered and d in self.streams:
-            days, values, indices, size = self.streams[d]
-            if size == len(scans):
-                n = bisect_right(days, read_day, key=lambda x: x[0])
-                return days, values, n, indices[n-1] if n else 0
-        days, values, indices = [], [], []
-        running = {}
-        pos = active = last = 0
+        days, values, indices = self.merged(d, scans, masks)
+        n = bisect_right(days, read_day, key=lambda x: x[0])
+        return days, values, n, indices[n-1] if n else 0
+
+    def merged(self, d, scans, masks):
+        cached = self.streams.get(d)
+        if cached is None or cached[3] != len(scans):
+            days, values, indices = [], [], []
+            self.extend(scans, masks, days, values, indices, 0, len(scans),
+                        None, self.fleet.day, 0, 0)
+            cached = self.streams[d] = days, values, indices, len(scans)
+        return cached[:3]
+
+    def prefix(self, d, scans, masks, start, end, known, day):
+        # The merged events preceding the omitted scan are still correct.
+        # Each event carries the one-based index of its latest scan.
+        pos = 0
+        if self.changes:
+            days, values, indices = self.merged(d, scans, masks)
+            n = bisect_right(indices, start)
+            pos = bisect_left(self.dates, (scans[start][0], scans[start][2]))
+        else:
+            days, values, n = scans, masks, start
+        while end > start and scans[end-1][3] > known:
+            end -= 1
+        if end == start and (pos == len(self.dates) or self.dates[pos][0] > day):
+            return days, values, n, start
+        days, values = days[:n], values[:n]
+        last = self.extend(scans, masks, days, values, [], start, end, known, day, pos, start)
+        return days, values, len(days), last
+
+    def extend(self, scans, masks, days, values, indices, start, end, known, day_limit, pos, last):
+        running = scans[last-1][1] if last else {}
+        active = values[-1] if values else 0
         # Merge revisions and scans by (day, acceptance sequence). A range
         # can close and reopen an exposure between scans on the same day.
         def advance(moment):
@@ -117,10 +149,9 @@ class History:
                         values.append(active)
                         indices.append(last)
 
-        for j, scan in enumerate(scans):
-            if filtered and j >= end:
-                break
-            if filtered and scan[3] > known:
+        for j in range(start, end):
+            scan = scans[j]
+            if known is not None and scan[3] > known:
                 continue
             advance((scan[0], scan[2]))
             running = scan[1]
@@ -129,11 +160,8 @@ class History:
             days.append((scan[0],))
             values.append(active)
             indices.append(last)
-        advance((self.fleet.day+1, 0))
-        if not filtered:
-            self.streams[d] = days, values, indices, len(scans)
-        n = bisect_right(days, read_day, key=lambda x: x[0])
-        return days, values, n, indices[n-1] if n else 0
+        advance((day_limit+1, 0))
+        return last
 
     def compile_edges(self):
         # Each release gets a single bit. Scans select one bit per installed
@@ -250,6 +278,12 @@ class Past:
                 cutoff = day - delay(a['severity']) - 1
                 if a['published_day'] <= cutoff:
                     self.bands[cutoff] |= bit
+        # Identical bit planes contribute the same exposure counts.
+        weights = defaultdict(int)
+        for b, plane in enumerate(self.severity):
+            if plane:
+                weights[plane] += 1 << b
+        self.weights = tuple(weights.items())
         self.delay = delay
         self.summary = None
 
@@ -295,10 +329,10 @@ class Past:
                     late |= held
             overdue += late.bit_count()
             criticality = fleet.record_at(d, self.day)['criticality']
-            for b, plane in enumerate(self.severity):
+            for plane, weight in self.weights:
                 ordinary = active & plane
                 flagged = ordinary & self.exploited
-                risk += (criticality << b) * (ordinary.bit_count() + 9 * flagged.bit_count()
+                risk += criticality * weight * (ordinary.bit_count() + 9 * flagged.bit_count()
                         + 4 * (ordinary & late).bit_count() + 36 * (flagged & late).bit_count())
         self.summary = dict(day=self.day, open_exposures=count, overdue=overdue,
                             exploited_open=exploited, risk=risk)

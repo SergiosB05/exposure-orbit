@@ -509,12 +509,15 @@ class Fleet:
                 else:
                     a = dict(a, amended_day=day, **{k: v for k, v in b.items() if k != 'day'})
                 self.revisions[target].append((day, self.sequence, a))
-                self.history = None
-                for v, ids in self.coverage[p].items():
-                    if op != 'withdrawal' and contains(a, v):
-                        ids.add(target)
-                    else:
-                        ids.discard(target)
+                # Severity changes affect the read-day deadline and weight
+                # but leave all compiled exposure intervals intact.
+                if op == 'withdrawal' or 'ranges' in b:
+                    self.history = None
+                    for v, ids in self.coverage[p].items():
+                        if op != 'withdrawal' and contains(a, v):
+                            ids.add(target)
+                        else:
+                            ids.discard(target)
             self.index.pop(p, None)
             self.advisories[target] = self.by_package[p][target] = a
             return 200, {'advisory': a}

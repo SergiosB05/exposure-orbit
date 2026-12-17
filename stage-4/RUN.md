@@ -97,6 +97,10 @@ examples measure specific synthetic workloads only.
 Run `python -B test_stage4.py` for the frozen Stage 3 migration, abrupt disk
 recovery, retry concurrency, amendments, flags, acceptance, and late scans.
 Run `python -B test_moments.py` for a comparison against direct event replay.
+Run `python -B -c "from test_latency import late_regressions; late_regressions()"`
+for 50 concurrent knowledge cutoffs with one-day delays and out-of-order
+scans up to 14 days late. Each read reuses the history before the first
+omitted scan and merges only the affected tail with advisory changes.
 Run `python -B -c "from test_latency import amendment_regressions; amendment_regressions()"`
 to time full imports with escaped keys, revisions on one or three days,
 changing coverage, the first summary, 50 concurrent historical summaries

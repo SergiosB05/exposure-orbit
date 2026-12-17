@@ -58,7 +58,7 @@ def filtered(journal, expected=None):
         assert max(durations) < 1
 
 
-def varied(prefix='scan/', all_roles=False, stage='v4', disk=False, revisions=(), changing=False):
+def varied(prefix='scan/', all_roles=False, stage='v4', disk=False, revisions=(), changing=False, lag=0):
     os.environ['EXPOSURE_DB'] = ':memory:'
     seed = dict(reset, teams=[dict(team_id=str(i), token=str(i)) for i in range(20)],
                 deployments=[dict(deployment_id=str(d), team_id=str(d % 20), criticality=2,
@@ -84,7 +84,15 @@ def varied(prefix='scan/', all_roles=False, stage='v4', disk=False, revisions=()
     active = {}
     counts = {}
     cutoff = 15
+    deferred = []
+    expected = {}
     for day in range(180):
+        if lag == 1 and 129 <= day <= 178:
+            counts[day] = len(active)*20, sum(start < day-7 for start in active.values())*20
+            add('/deployments/0/changes', dict(day=day+1, criticality=2), 'ops')
+        if lag == 14 and day == 129:
+            baseline = active.copy()
+        batch = []
         installed = {}
         for d in range(300):
             items = [rng.choice(options) for options in releases[:30]]
@@ -94,7 +102,13 @@ def varied(prefix='scan/', all_roles=False, stage='v4', disk=False, revisions=()
                     active.setdefault((d, n), day)
                 else:
                     active.pop((d, n), None)
-            add(f'/deployments/{d}/scans', dict(day=day, packages=items), 'scanner')
+            if lag == 14 and day >= 129:
+                batch.append(items)
+            else:
+                add(f'/deployments/{d}/scans', dict(day=day, packages=items), 'scanner')
+        if batch:
+            receipt = min(179, day + 1 + (day * 5) % 14)
+            deferred.append((receipt, day, batch, installed))
         if day in revisions:
             cutoff = 10 if changing and cutoff == 15 else 15
             for i in range(600):
@@ -105,7 +119,28 @@ def varied(prefix='scan/', all_roles=False, stage='v4', disk=False, revisions=()
                     active.setdefault(pair, day)
                 else:
                     active.pop(pair, None)
-        counts[day] = len(active)*20, sum(start < day-7 for start in active.values())*20
+        if day not in counts:
+            counts[day] = len(active)*20, sum(start < day-7 for start in active.values())*20
+    if deferred:
+        assert cutoff == 15 and all(day < 129 for day in revisions)
+        for receipt, day, batch, _ in sorted(deferred):
+            add('/deployments/0/changes', dict(day=receipt, criticality=2), 'ops')
+            for d, items in enumerate(batch):
+                add(f'/deployments/{d}/scans', dict(day=day, packages=items), 'scanner')
+        # Independent chronological replay of only the batches then known.
+        for day in range(129, 179):
+            snapshot = baseline.copy()
+            latest = None
+            for receipt, when, _, versions in deferred:
+                if receipt <= day:
+                    latest = versions
+                    for pair, v in versions.items():
+                        if v < cutoff:
+                            snapshot.setdefault(pair, when)
+                        else:
+                            snapshot.pop(pair, None)
+            counts[day] = len(snapshot)*20, sum(start < day-7 for start in snapshot.values())*20
+            expected[day] = snapshot, latest
     journal = Journal()
     journal.replace(rows, None)
     doc = journal.export()
@@ -151,7 +186,7 @@ def varied(prefix='scan/', all_roles=False, stage='v4', disk=False, revisions=()
             barrier = threading.Barrier(50)
             def read(day):
                 barrier.wait()
-                duration, answer = request(port, '/summary?as_of='+str(day))
+                duration, answer = request(port, f'/summary?as_of={day}' + (f'&known={day}' if lag else ''))
                 count, late = counts[day]
                 assert answer == dict(day=day, open_exposures=count, overdue=late,
                                       exploited_open=0, risk=180*(count+4*late))
@@ -160,6 +195,29 @@ def varied(prefix='scan/', all_roles=False, stage='v4', disk=False, revisions=()
                 peak = max(pool.map(read, range(129, 179)))
             print('50 distinct historical summaries, max %.3fs' % peak)
             assert peak < 1
+            if expected:
+                def page(day):
+                    barrier.wait()
+                    elapsed, answer = request(port, f'/exposures?as_of={day}&known={day}&limit=500')
+                    assert answer['has_more'] and len(answer['exposures']) == 500
+                    for row in answer['exposures']:
+                        pair = int(row['deployment_id']), int(row['advisory_id']) % 30
+                        snapshot, latest = expected[day]
+                        assert row['opened_day'] == snapshot[pair]
+                        if latest is not None:
+                            assert row['version'] == f'1.0.{latest[pair]}'
+                        assert row['via'] == [row['package']]
+                    return elapsed
+                with ThreadPoolExecutor(50) as pool:
+                    peak = max(pool.map(page, range(129, 179)))
+                print('50 distinct known exposure pages, max %.3fs' % peak)
+                assert peak < 1
+
+
+def late_regressions():
+    varied(lag=1)
+    varied(lag=1, revisions=(45, 90), changing=True)
+    varied(lag=14, revisions=(45, 90), changing=True)
 
 
 def amendment_regressions():
