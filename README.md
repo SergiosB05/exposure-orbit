@@ -1,5 +1,7 @@
 # Exposure Orbit
 
+*Working draft based on participant notes and the BAND record. The participant?s own write-up is pending.*
+
 **Starfield Labs Dark Factory Hackathon · Exposure track**
 
 Three services run a vulnerable library. Only one can be upgraded today. **Which upgrade should the team make, and how will it know the risk has actually fallen?**
@@ -65,5 +67,3 @@ These additional timing tests ran locally without enforced container limits. The
 | What changed after review? | [Verification record](docs/verification.md) and the [full BAND session](room.json), searchable by commit hash |
 | How much model usage did the run require? | [Usage export](usage.json) across three agent sessions |
 | How does the service reconstruct the past? | [Request journal](stage-4/server.py), [historical queries](stage-4/history.py) and [replay tests](stage-4/test_moments.py) |
-
-*Writing credit. Codex drafted this account in English from Sergios Bexis’s statements in Greek and the recorded work of the Orbit agents.*

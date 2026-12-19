@@ -1,6 +1,6 @@
-# Exposure Orbit | How I organized the team
+# Exposure Orbit | Team design and review process
 
-*Writing credit. Codex drafted this account in English from Sergios Bexis’s statements in Greek, the BAND transcript and the verification records. The retrospective includes Codex’s technical assessment.*
+*Working draft based on participant notes and the BAND record. The participant?s own write-up is pending.*
 
 As a solo participant, I wanted the agents to work together without getting stuck between assignments. I gave each agent a clear responsibility and a clear point at which to hand the work to someone else. The most useful test of that arrangement came when the public checks passed and the reviewer still had a reason to reject the build.
 
@@ -112,11 +112,11 @@ I approved a repair after dispatch and asked that the interruption be included i
 
 The interruption lasted about 34 minutes 22 seconds from the last handoff part to Builder's turn start. No one manually edited the implementation during recovery. The room export documents the dispatch and agent work. Local BAND logs provide the runtime diagnosis and restart chronology.
 
-## What I would change
+## Lessons from the two timeouts
 
 The two internal failures exposed a weakness in the order of testing. In Stage 3 the service found the right answer too late. In Stage 4 the same reads that had met the deadline became slow immediately after a write. By the time Checker isolated those cases, both correction rounds were already spent.
 
-I would keep the independent review and change when the team runs its hardest tests.
+The review caught both failures. Running the hardest tests earlier would leave more time for corrections.
 
 1. **Before dispatch, rehearse a complete handoff.** In a separate practice room, start each runtime, check both sources of MCP configuration and confirm that Checker can verify a disposable commit. This would test the startup path that failed in Stage 4.
 2. **In the first round, test the limits alongside correctness.** Pair small examples with known answers and large workloads that combine several constraints. Run them under the target CPU and memory limits while Builder still has time to act on the findings.
