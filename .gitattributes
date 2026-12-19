@@ -1,4 +1,6 @@
 # Preserve the original evidence bytes on Windows and Unix checkouts.
 /room.json -text
-/usage.json -text
+/usage.json -text whitespace=cr-at-eol
 /mandates/*.md -text
+/docs/*.md text eol=lf
+/docs/*.png binary
